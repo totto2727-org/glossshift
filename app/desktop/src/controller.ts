@@ -70,7 +70,7 @@ const manageRequests = (
 ): Effect.Effect<RequestCommands, never, Scope.Scope> =>
   Effect.gen(function* () {
     const scope = yield* Effect.scope
-    const active = yield* Ref.make(Option.none<Fiber.Fiber<void, never>>())
+    const active = yield* Ref.make(Option.none<Fiber.Fiber<void>>())
     const runRequest = executeRequest(ports, settings, mailboxes)
     const stop = Effect.gen(function* () {
       const previous = yield* Ref.getAndSet(active, Option.none())
@@ -145,11 +145,9 @@ const runActor = (
       yield* Effect.forEach(next.directives, interpret, { discard: true })
     })
   return Effect.gen(function* () {
-    while (true) {
-      const message = yield* poll
-      yield* Option.isNone(message) ? awaitMessage : applyMessage(message.value)
-    }
-  })
+    const message = yield* poll
+    yield* Option.isNone(message) ? awaitMessage : applyMessage(message.value)
+  }).pipe(Effect.forever({ disableYield: true }))
 }
 
 const makeRequestId = Effect.gen(function* () {
@@ -173,7 +171,7 @@ const submitRequest =
         )
       }
       const id = yield* nextId
-      yield* send(ControllerMessages.RequestCaptured({ id, targetLanguage: target, text }))
+      return yield* send(ControllerMessages.RequestCaptured({ id, targetLanguage: target, text }))
     })
 
 const controllerPorts = (

@@ -15,7 +15,7 @@ export const runAutostartCommand = (
   Effect.gen(function* () {
     const { runAutostart } = yield* Effect.tryPromise({
       catch: () => cliError('The autostart runtime could not be loaded.'),
-      try: () => import('@glossshift/runtime/autostart'),
+      try: async () => import('@glossshift/runtime/autostart'),
     })
     return yield* runAutostart(args)
   })

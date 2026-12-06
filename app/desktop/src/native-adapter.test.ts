@@ -1,4 +1,4 @@
-import { Predicate, Effect, Fiber, MutableRef, Option, Queue, Stream } from 'effect'
+import { Predicate, Effect, Fiber, Option, Queue, Stream } from 'effect'
 import type { Scope } from 'effect'
 import { expect, test } from 'nsh/test'
 
@@ -6,6 +6,7 @@ import type { NativeConnection } from './application.tsx'
 import { createController } from './controller.ts'
 import type { PopupController } from './controller.ts'
 import { createDesktopControls } from './desktop-controls.ts'
+import { shortcutFixture } from './desktop-shortcuts.test.fixture.ts'
 import { connectDesktopShortcuts } from './desktop-shortcuts.ts'
 import { NativeCommands, RequestIdSchema } from './domain.ts'
 import type { NativeCommand } from './domain.ts'
@@ -33,7 +34,7 @@ export const adapterFixture = Effect.gen(function* () {
     setTray: (options) => {
       desktopEvents.push(Predicate.isNullish(options) ? 'tray:remove' : 'tray:install')
     },
-    writeText: (text) =>
+    writeText: async (text) =>
       // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
       Effect.runPromise(
         Effect.sync(() => {
@@ -52,14 +53,13 @@ export const adapterFixture = Effect.gen(function* () {
     connectShortcuts: () =>
       Effect.acquireRelease(Effect.succeed(Stream.fromQueue(controls)), () => Queue.shutdown(controls)),
     installControls: desktop.install,
-    // oxlint-disable-next-line unicorn/no-useless-undefined -- The NSH window installer returns Effect<undefined>; Effect.void is not this contract.
     installWindow: () => Effect.succeed(undefined),
     selection: { capture: Effect.die('Unexpected recapture'), permission: Effect.succeed(true) },
     translation: local.service,
   }
   return { controls, desktop, desktopEvents, local, options }
 })
-const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
   Effect.runPromise(effect.pipe(Effect.timeout('5 seconds')))
 
@@ -81,19 +81,10 @@ const focusedFixture = (
 ): Effect.Effect<Readonly<{ options: DesktopAdapterOptions; press: () => void; focused: Queue.Queue<true> }>> =>
   Effect.gen(function* () {
     const focused = yield* Queue.bounded<true>(1)
-    const press = MutableRef.make(Option.none<() => void>())
+    const shortcuts = shortcutFixture()
     const options: DesktopAdapterOptions = {
       ...context.options,
-      connectShortcuts: (configuration, capture) =>
-        connectDesktopShortcuts(configuration, capture, {
-          register: async (_key, onPress) => {
-            MutableRef.set(press, Option.some(onPress))
-            return true
-          },
-          unregister: () => {
-            MutableRef.set(press, Option.none())
-          },
-        }),
+      connectShortcuts: (configuration, capture) => connectDesktopShortcuts(configuration, capture, shortcuts.boundary),
       installControls: context.desktop.install.pipe(
         Effect.map((controls) => ({
           ...controls,
@@ -108,7 +99,11 @@ const focusedFixture = (
         permission: Effect.succeed(true),
       },
     }
-    return { focused, options, press: () => Option.getOrThrow(MutableRef.get(press))() }
+    return {
+      focused,
+      options,
+      press: shortcuts.press,
+    }
   })
 
 const dispatchCapture =

@@ -14,7 +14,7 @@ const request = {
   targetLanguage: 'ja',
   text: '# original\n<literal>',
 }
-const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
   Effect.runPromise(effect.pipe(Effect.timeout('5 seconds')))
 

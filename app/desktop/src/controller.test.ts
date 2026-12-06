@@ -27,7 +27,7 @@ const fixture = (
     const cancelled = yield* Queue.bounded<RequestId>(8)
     const clipboard = yield* Ref.make('')
     const actions = yield* Ref.make<Readonly<string[]>>([])
-    const record = (action: string): Effect.Effect<void, never, never> => Ref.update(actions, Array.append(action))
+    const record = (action: string): Effect.Effect<void> => Ref.update(actions, Array.append(action))
     const ports: NativePorts = {
       cancel: (id) => Queue.offer(cancelled, id).pipe(Effect.asVoid),
       capture: capture.pipe(Effect.tap(() => record('capture'))),
@@ -52,13 +52,10 @@ const fixture = (
     return { actions, cancelled, clipboard, events, ports, requests }
   })
 
-const until = (
-  controller: PopupController,
-  predicate: (state: PopupState) => boolean,
-): Effect.Effect<PopupState, never, never> =>
+const until = (controller: PopupController, predicate: (state: PopupState) => boolean): Effect.Effect<PopupState> =>
   controller.snapshots.pipe(Stream.filter(predicate), Stream.runHead, Effect.map(Option.getOrThrow))
 
-const run = <A, E>(program: Effect.Effect<A, E, never>): Promise<A> =>
+const run = async <A, E>(program: Effect.Effect<A, E>): Promise<A> =>
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
   Effect.runPromise(program.pipe(Effect.timeout('5 seconds')))
 

@@ -111,7 +111,7 @@ const checkForOverwrite = (outputs: Readonly<string[]>): Effect.Effect<void, Fil
       (output) =>
         Effect.gen(function* () {
           if (yield* fs.exists(output)) {
-            return yield* Effect.fail(cliError(`output file '${output}' already exists; pass --force to overwrite it`))
+            yield* Effect.fail(cliError(`output file '${output}' already exists; pass --force to overwrite it`))
           }
         }),
       { discard: true },

@@ -161,16 +161,18 @@ export const generate = (
       }
       const abort = yield* Effect.acquireRelease(
         Effect.sync(() => new AbortController()),
-        (controller) => Effect.sync(() => controller.abort()),
+        (controller) =>
+          Effect.sync(() => {
+            controller.abort()
+          }),
       )
       const budget = Math.min(config.maxTokens, config.contextSize - input.tokens.length)
       const iterator = completion(server, { budget, stops: input.stops, tokens: input.tokens }, abort.signal)
       const iterable: AsyncIterable<string> = {
         [Symbol.asyncIterator]: () => ({
-          next: () => iterator.next(),
-          return: () => {
+          next: async () => iterator.next(),
+          return: async () => {
             abort.abort()
-            // oxlint-disable-next-line unicorn/no-useless-undefined -- AsyncGenerator.return requires the completion value even when the generator returns void.
             return iterator.return(undefined)
           },
         }),

@@ -7,7 +7,9 @@ test('NSH popup renders native safe Markdown, toggles plain text, and dispatches
   const app = await open('./ui.test.fixture.tsx')
   await app.waitFor('Translation complete')
   const rendered = app.texts()
-  Array.forEach(labels, (label) => expect(rendered).toContain(label))
+  Array.forEach(labels, (label) => {
+    expect(rendered).toContain(label)
+  })
   await app.press('label:Plain text')
   expect(app.texts()).toContain('# Source heading\n\nSelected **before** activation.')
   await app.press('Copy Translation')

@@ -19,7 +19,14 @@ const fixture = (): ControlFixture => {
   const events: string[] = []
   const tray = MutableRef.make(Option.none<TraySetting>())
   const boundary: Boundary = {
-    mainWindow: () => ({ focus: () => events.push('focus'), hide: () => events.push('hide') }),
+    mainWindow: () => ({
+      focus: () => {
+        events.push('focus')
+      },
+      hide: () => {
+        events.push('hide')
+      },
+    }),
     quit: () => {
       events.push('quit')
     },
@@ -27,7 +34,7 @@ const fixture = (): ControlFixture => {
       MutableRef.set(tray, Option.some(options))
       events.push(Predicate.isNullish(options) ? 'tray:remove' : 'tray:install')
     },
-    writeText: (text) => {
+    writeText: async (text) => {
       events.push(`copy:${text}`)
       // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
       return Effect.runPromise(Effect.void)
@@ -36,7 +43,7 @@ const fixture = (): ControlFixture => {
   return { boundary, events, tray: () => Option.getOrUndefined(MutableRef.get(tray)) }
 }
 // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
-const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 
 test('desktop ports copy raw text and focus or hide the retained main window only on demand', async () => {
   const testContext = fixture()
@@ -61,7 +68,7 @@ const exerciseTray = (tray: TraySetting | undefined): void => {
   // oxlint-disable-next-line unicorn/no-null -- The click event reports null when NSH cannot locate the icon.
   tray.onClick?.({ bounds: null })
   const item = tray.menu?.[0]
-  if (!item || !('label' in item)) {
+  if (!Predicate.isObject(item) || !('label' in item)) {
     throw new MockNativeFailure({ message: 'Missing Quit item' })
   }
   expect(item.label).toBe('Quit GlossShift')
@@ -73,7 +80,9 @@ test('tray offers reopen and quit actions and is removed when its scope ends', a
   const desktop = createDesktopControls(testContext.boundary)
   const runTray = Effect.andThen(
     desktop.install,
-    Effect.sync(() => exerciseTray(testContext.tray())),
+    Effect.sync(() => {
+      exerciseTray(testContext.tray())
+    }),
   )
   await run(Effect.scoped(runTray))
   expect(testContext.events).toEqual(['tray:install', 'focus', 'quit', 'tray:remove'])
@@ -136,7 +145,7 @@ test('missing windows and clipboard failures expose public action-required messa
     // oxlint-disable-next-line unicorn/no-null -- A missing window is represented by the null result of NSH Window.get.
     mainWindow: () => null,
     // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
-    writeText: () => Effect.runPromise(Effect.fail('private native details')),
+    writeText: async () => Effect.runPromise(Effect.fail('private native details')),
   })
   const reveal = await run(desktop.controls.reveal.pipe(Effect.flip))
   const copy = await run(desktop.controls.copy('private source').pipe(Effect.flip))

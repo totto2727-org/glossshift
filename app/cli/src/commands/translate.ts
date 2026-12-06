@@ -14,7 +14,7 @@ import type { BatchOptions } from '#cli/translation-plan.ts'
 const initializeTranslation = Effect.gen(function* () {
   const module = yield* Effect.tryPromise({
     catch: () => cliError('The local translation runtime could not be loaded.'),
-    try: () => import('@glossshift/runtime/translation'),
+    try: async () => import('@glossshift/runtime/translation'),
   })
   const config = yield* loadConfig
   return yield* module.makeTranslation(config)
@@ -70,7 +70,7 @@ const ensureReadable = (file: string): Effect.Effect<void, CliError, FileSystem.
     const fs = yield* FileSystem.FileSystem
     const info = yield* fs.stat(file).pipe(Effect.mapError(() => cliError(`input file '${file}' could not be read`)))
     if (info.type !== 'File') {
-      return yield* Effect.fail(cliError(`input file '${file}' is not a regular file`))
+      yield* Effect.fail(cliError(`input file '${file}' is not a regular file`))
     }
   })
 
@@ -85,7 +85,7 @@ export const makeTranslateCommand = <E, R>(
 ): Command.Command<
   'gshift',
   TranslateFlags,
-  Effect.Success<Command.Command<'gshift', TranslateFlags>>,
+  object,
   PlatformError.PlatformError | CliError | E,
   Stdio.Stdio | FileSystem.FileSystem | Path.Path | Exclude<R, GlobalFlag.Setting.Identifier<'log-level'>>
 > =>

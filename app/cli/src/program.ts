@@ -19,7 +19,7 @@ export const runCli = (args: Readonly<string[]>): ReturnType<typeof executeTrans
         : formatter.formatHelpDoc(event.helpDoc) + (invalid ? `\n${formatter.formatErrors(event.errors)}` : '')
       return Stream.run(
         Stream.succeed(`${text}\n`),
-        (invalid ? stdio.stderr : stdio.stdout)({ endOnDone: false }),
+        invalid ? stdio.stderr({ endOnDone: false }) : stdio.stdout({ endOnDone: false }),
       ).pipe(Effect.orDie)
     }
     return yield* executeTranslation(Array.isReadonlyArrayEmpty(args) ? ['--help'] : args).pipe(

@@ -11,9 +11,8 @@ import { platformFailure, unsupported } from './errors.ts'
 
 const firstArgument = 0
 
-export const make = (
-  options: Parameters<typeof Stdio.make>[typeof firstArgument],
-): Layer.Layer<Stdio.Stdio, never, never> => Layer.succeed(Stdio.Stdio, Stdio.make(options))
+export const make = (options: Parameters<typeof Stdio.make>[typeof firstArgument]): Layer.Layer<Stdio.Stdio> =>
+  Layer.succeed(Stdio.Stdio, Stdio.make(options))
 
 const decodeText = (decoder: TextDecoder, value?: string | Uint8Array): string => {
   if (Predicate.isString(value)) {
@@ -47,7 +46,7 @@ const textSink = <E, R>(
  * @param {ReadonlyArray<string>} args Arguments supplied to the native host.
  * @returns {Layer.Layer} Stdio services for a GUI or TUI host.
  */
-export const unavailable = (args: Readonly<string[]>): Layer.Layer<Stdio.Stdio, never, never> =>
+export const unavailable = (args: Readonly<string[]>): Layer.Layer<Stdio.Stdio> =>
   make({
     args: Effect.succeed(args),
     stderr: () => textSink((text) => Console.error(text)),
@@ -103,7 +102,7 @@ export type CaptureOptions = Readonly<{
  * @param {CaptureOptions} options Launcher-owned capture paths and terminal information.
  * @returns {Layer.Layer} Stdio services backed by the launcher capture files.
  */
-export const capture = (options: CaptureOptions): Layer.Layer<Stdio.Stdio, never, never> =>
+export const capture = (options: CaptureOptions): Layer.Layer<Stdio.Stdio> =>
   make({
     args: Effect.succeed(options.args),
     stderr: () => output(options.stderr, options.coreutils),
@@ -117,7 +116,7 @@ export const capture = (options: CaptureOptions): Layer.Layer<Stdio.Stdio, never
             }
             return yield* Effect.tryPromise({
               catch: (cause) => platformFailure({ cause, method: 'read capture', module: 'Stdio', path: file }),
-              try: () => native.readFile(file),
+              try: async () => native.readFile(file),
             })
           }),
         ),

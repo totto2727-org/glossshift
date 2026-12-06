@@ -51,7 +51,7 @@ const renderCommands = ({ cancel: onCancel, hide: onHide, quit: onQuit, terminal
       <Button accessibilityLabel='Cancel translation' class={commandClass} onPress={onCancel}>
         {cancelLabel}
       </Button>
-      {!terminal && (
+      {terminal !== true && (
         <Button class={commandClass} onPress={onHide}>
           {hideLabel}
         </Button>
@@ -65,10 +65,16 @@ const renderCommands = ({ cancel: onCancel, hide: onHide, quit: onQuit, terminal
 
 export const PopupView = (props: PopupViewProps): JSX.Element => {
   // oxlint-disable-next-line react-perf/jsx-no-new-function-as-prop -- The NSH handler forwards the source pane with this view's native controller.
-  const onCopySource = (): void => props.copy('Source')
+  const onCopySource = (): void => {
+    props.copy('Source')
+  }
   // oxlint-disable-next-line react-perf/jsx-no-new-function-as-prop -- The NSH handler forwards the translation pane with this view's native controller.
-  const onCopyTranslation = (): void => props.copy('Translation')
-  const onModeChange: ModeChange = ({ checked }) => props.setMode(checked ? 'Plain' : 'Markdown')
+  const onCopyTranslation = (): void => {
+    props.copy('Translation')
+  }
+  const onModeChange: ModeChange = ({ checked }) => {
+    props.setMode(checked ? 'Plain' : 'Markdown')
+  }
   const heading = renderHeading(props, onModeChange)
   const panes = (
     <View class='flex-1 min-h-0 flex-row gap-2'>

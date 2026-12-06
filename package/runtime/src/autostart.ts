@@ -36,9 +36,8 @@ const decodeAgent = Schema.decodeUnknownEffect(Agent, { onExcessProperty: 'error
 const Bundle = Schema.Struct({ CFBundleExecutable: Schema.String, CFBundleIdentifier: Schema.String })
 // oxlint-disable-next-line rules/prefer-non-unknown-decode -- The external application plist is untrusted until its bundle shape is validated.
 const decodeBundle = Schema.decodeUnknownEffect(Bundle)
-const fail = (message: string): Effect.Effect<never, AutostartError, never> =>
-  Effect.fail(new AutostartError({ message }))
-const parsePlist = (source: Uint8Array): Effect.Effect<unknown, AutostartError, never> =>
+const fail = (message: string): Effect.Effect<never, AutostartError> => Effect.fail(new AutostartError({ message }))
+const parsePlist = (source: Uint8Array): Effect.Effect<unknown, AutostartError> =>
   Effect.try({
     catch: () => new AutostartError({ message: 'invalid or unrelated autostart plist' }),
     try: (): unknown =>
@@ -83,10 +82,13 @@ const optionalStat = (
 const validateExecutable = (executable: string): Effect.Effect<undefined, RegistrationError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const info = yield* fs.stat(executable)
-    if (info.type !== 'File' || !hasPermission(info.mode, executableBits)) {
-      return yield* fail('bundle executable must be an executable file')
-    }
+    return yield* fs.stat(executable).pipe(
+      Effect.filterOrElse(
+        (info) => info.type === 'File' && hasPermission(info.mode, executableBits),
+        () => fail('bundle executable must be an executable file'),
+      ),
+      Effect.as(undefined),
+    )
   })
 
 const validateApp = (
@@ -109,7 +111,7 @@ const validateApp = (
     ) {
       return yield* fail('bundle identity does not match GlossShift')
     }
-    yield* validateExecutable(path.join(app, 'Contents/MacOS', bundle.CFBundleExecutable))
+    return yield* validateExecutable(path.join(app, 'Contents/MacOS', bundle.CFBundleExecutable))
   })
 
 type Registration = Readonly<{
@@ -155,7 +157,7 @@ const checkDirectories = (
         const info = yield* optionalStat(name)
         if (Option.isSome(info)) {
           if (info.value.type !== 'Directory' || !isOwned(info.value, files.owner)) {
-            return yield* fail('unsafe registration directory')
+            yield* fail('unsafe registration directory')
           }
         } else if (create) {
           yield* fs.makeDirectory(name, { mode: 0o700 })

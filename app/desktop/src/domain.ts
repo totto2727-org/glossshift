@@ -16,7 +16,7 @@ export const TranslationEvents = Data.taggedEnum<TranslationEvent>()
 export type NativeCommand = Data.TaggedEnum<{
   Captured: Readonly<{ id: RequestId; targetLanguage: string; text: string }>
   CaptureFailed: Readonly<{ message: string }>
-  Reopened: Record<never, never>
+  Reopened: object
 }>
 export const NativeCommands = Data.taggedEnum<NativeCommand>()
 
@@ -36,12 +36,12 @@ export type ControllerMessage =
       Request: Readonly<{ id: RequestId; targetLanguage: string }>
       RequestCaptured: Readonly<{ id: RequestId; targetLanguage: string; text: string }>
       Captured: Readonly<{ id: RequestId; sourceText: string }>
-      Cancel: Record<never, never>
+      Cancel: object
       SetMode: Readonly<{ mode: DisplayMode }>
       Copy: Readonly<{ pane: Pane }>
-      Copied: Record<never, never>
-      Hide: Record<never, never>
-      Quit: Record<never, never>
+      Copied: object
+      Hide: object
+      Quit: object
       ActionFailed: Readonly<{ message: string }>
       RevealFailed: Readonly<{ message: string }>
     }>
@@ -50,11 +50,11 @@ export const ControllerMessages = Data.taggedEnum<ControllerMessage>()
 export type Directive = Data.TaggedEnum<{
   Start: Readonly<{ id: RequestId; targetLanguage: string }>
   StartCaptured: Readonly<{ id: RequestId; targetLanguage: string; text: string }>
-  Stop: Record<never, never>
+  Stop: object
   Copy: Readonly<{ text: string }>
-  Reveal: Record<never, never>
-  Hide: Record<never, never>
-  Quit: Record<never, never>
+  Reveal: object
+  Hide: object
+  Quit: object
 }>
 export const Directives = Data.taggedEnum<Directive>()
 

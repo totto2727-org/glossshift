@@ -1,6 +1,6 @@
 import { TranslationError } from '@glossshift/runtime/config'
 import type { Array, PlatformError } from 'effect'
-import { Data, Predicate, Effect, FileSystem, Path, Result, Sink, Stdio, Stream } from 'effect'
+import { Data, Formatter, Predicate, Effect, FileSystem, Path, Result, Sink, Stdio, Stream } from 'effect'
 
 import { runBatch } from './translate-batch.ts'
 import type { CliError } from './translation-error.ts'
@@ -11,22 +11,23 @@ class FilesystemFixtureMismatch extends Data.TaggedError('FilesystemFixtureMisma
 
 const equal = (actual: unknown, expected: unknown): void => {
   if (actual !== expected) {
-    throw new FilesystemFixtureMismatch({ message: `Filesystem acceptance mismatch: ${actual} !== ${expected}` })
+    throw new FilesystemFixtureMismatch({
+      message: `Filesystem acceptance mismatch: ${Formatter.format(actual)} !== ${Formatter.format(expected)}`,
+    })
   }
 }
-const rejects = <A, E, R>(program: Effect.Effect<A, E, R>, pattern: RegExp): Effect.Effect<undefined, never, R> =>
+const rejects = <A, E, R>(program: Effect.Effect<A, E, R>, pattern: RegExp): Effect.Effect<void, never, R> =>
   Effect.gen(function* () {
     const result = yield* Effect.result(program)
     if (Result.isSuccess(result)) {
-      return yield* Effect.die(new FilesystemFixtureMismatch({ message: `Expected rejection: ${pattern}` }))
-    }
-    const { failure } = result
-    const message =
-      Predicate.isObject(failure) && !Predicate.isFunction(failure) && 'message' in failure
-        ? `${failure['message']}`
-        : `${failure}`
-    if (!pattern.test(message)) {
-      return yield* Effect.die(new FilesystemFixtureMismatch({ message: `Unexpected rejection: ${message}` }))
+      yield* Effect.die(new FilesystemFixtureMismatch({ message: `Expected rejection: ${pattern}` }))
+    } else {
+      const { failure } = result
+      const detail = Predicate.hasProperty(failure, 'message') ? failure.message : failure
+      const message = Predicate.isString(detail) ? detail : Formatter.format(detail)
+      if (!pattern.test(message)) {
+        yield* Effect.die(new FilesystemFixtureMismatch({ message: `Unexpected rejection: ${message}` }))
+      }
     }
   })
 

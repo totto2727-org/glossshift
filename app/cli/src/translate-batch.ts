@@ -16,7 +16,7 @@ export const colorEnabled = (color: ColorChoice, stdoutIsTerminal: boolean): boo
  * @param {string} source Raw Markdown displayed in the terminal.
  * @returns {Effect.Effect} The original text wrapped in terminal styling.
  */
-export const highlightMarkdown = (source: string): Effect.Effect<string, never, never> =>
+export const highlightMarkdown = (source: string): Effect.Effect<string> =>
   Effect.succeed(String.isEmpty(source) ? '' : `\u001B[36m${source}\u001B[0m`)
 
 export const MAX_TRANSLATION_BYTES = 8_388_608

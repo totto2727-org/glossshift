@@ -55,13 +55,13 @@ const safeNumber = (value: string): number => {
   }
   return parsed
 }
-const date = (value: string): Date => {
+const date = (value: string): FileSystem.File.Info['atime'] => {
   // oxlint-disable-next-line rules/no-js-date -- Effect FileSystem.File.Info exposes JavaScript Date for these timestamps.
   const result = new Date(safeNumber(value) * millisecondsPerSecond)
   if (!Number.isFinite(result.getTime())) {
     throw new InvalidFileMetadata({ message: 'Invalid date metadata' })
   }
-  return result
+  return Option.some(result)
 }
 
 const toFileInfo = (value: typeof Metadata.Type): FileSystem.File.Info => {
@@ -69,15 +69,15 @@ const toFileInfo = (value: typeof Metadata.Type): FileSystem.File.Info => {
   // oxlint-disable-next-line eslint/no-bitwise -- POSIX stat stores the file type in the high mode bits.
   const type = fileTypes.get(mode & fileTypeMask) ?? 'Unknown'
   return {
-    atime: Option.some(date(value.atime)),
-    birthtime: value.birthtime === '0' ? Option.none() : Option.some(date(value.birthtime)),
+    atime: date(value.atime),
+    birthtime: value.birthtime === '0' ? Option.none() : date(value.birthtime),
     blksize: Option.some(ByteSize.fromInputUnsafe(BigInt(value.blksize))),
     blocks: Option.some(BigInt(value.blocks)),
     dev: BigInt(value.dev),
     gid: Option.some(safeNumber(value.gid)),
     ino: Option.some(BigInt(value.ino)),
     mode,
-    mtime: Option.some(date(value.mtime)),
+    mtime: date(value.mtime),
     nlink: Option.some(BigInt(value.nlink)),
     rdev: Option.some(BigInt(value.rdev)),
     size: ByteSize.fromInputUnsafe(BigInt(value.size)),
@@ -101,7 +101,7 @@ export const make =
       // Native access validation also retains NSH's stable ENOENT and capability errors.
       yield* Effect.tryPromise({
         catch: (cause) => failure('stat', path, cause),
-        try: () => (follow ? native.stat(path) : native.lstat(path)),
+        try: async () => (follow ? native.stat(path) : native.lstat(path)),
       })
       const output = yield* runTool('stat', [...(follow ? ['-L'] : []), `--printf=${format}`, '--', path])
       const value = yield* decodeMetadata(output).pipe(

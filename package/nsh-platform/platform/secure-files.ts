@@ -11,11 +11,7 @@ import type { FileSystem } from 'effect'
 import { failure, unsupported, systemError } from './errors.ts'
 import type { RunTool } from './tools.ts'
 
-const call = <A>(
-  method: string,
-  file: string,
-  run: () => Promise<A>,
-): Effect.Effect<A, PlatformError.PlatformError, never> =>
+const call = <A>(method: string, file: string, run: () => Promise<A>): Effect.Effect<A, PlatformError.PlatformError> =>
   Effect.tryPromise({ catch: (cause) => failure(method, file, cause), try: run })
 
 type FileOperation<A> = Effect.Effect<A, PlatformError.PlatformError>
@@ -102,7 +98,7 @@ const linkError =
   (file: string): ((error: PlatformError.PlatformError) => FileOperation<never>) =>
   (error) =>
     Effect.gen(function* () {
-      const exists = yield* call('link', file, () => native.exists(file))
+      const exists = yield* call('link', file, async () => native.exists(file))
       if (exists) {
         return yield* Effect.fail(
           systemError('AlreadyExists', { method: 'link', module: 'FileSystem', pathOrDescriptor: file }),
@@ -120,7 +116,7 @@ const linkFiles =
     )
 
 const removeStagedFile = (file: string): Effect.Effect<void> =>
-  call('cleanup', file, () => native.unlink(file)).pipe(
+  call('cleanup', file, async () => native.unlink(file)).pipe(
     Effect.catchIf(
       (error) => Predicate.isTagged('NotFound')(error.reason),
       () => Effect.void,
@@ -148,15 +144,15 @@ const writeFile =
         const directory = yield* Effect.acquireRelease(
           temp(true, { directory: path.dirname(file) }),
           (stagingDirectory) =>
-            call('cleanup', stagingDirectory, () => native.rmdir(stagingDirectory)).pipe(Effect.orDie),
+            call('cleanup', stagingDirectory, async () => native.rmdir(stagingDirectory)).pipe(Effect.orDie),
         )
         const staged = `${directory}/content`
         yield* Effect.acquireRelease(
-          call('writeFile', staged, () => native.writeFile(staged, data)),
+          call('writeFile', staged, async () => native.writeFile(staged, data)),
           () => removeStagedFile(staged),
         )
         yield* chmod(staged, options?.mode ?? ownerReadWriteMode)
-        yield* flag === 'wx' ? link(staged, file) : call('rename', file, () => native.rename(staged, file))
+        yield* flag === 'wx' ? link(staged, file) : call('rename', file, async () => native.rename(staged, file))
       }),
     )
   }

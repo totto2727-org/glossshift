@@ -1,4 +1,16 @@
-import { Predicate, Config, ConfigProvider, Console, Effect, Result, FileSystem, Path, Stdio, Stream } from 'effect'
+import {
+  Cause,
+  Predicate,
+  Config,
+  ConfigProvider,
+  Console,
+  Effect,
+  Result,
+  FileSystem,
+  Path,
+  Stdio,
+  Stream,
+} from 'effect'
 import { mount, signal, Text } from 'nsh'
 
 import { verifyCompositions } from './composition.test.fixture.ts'
@@ -17,14 +29,14 @@ const verifyDefaultServices = (stage: ShowStage): Effect.Effect<void, Config.Con
     const path = yield* Path.Path
     stage('Stage path')
     if (path.resolve('child') !== '/synthetic/child') {
-      return yield* Effect.die('Path resolution failed')
+      yield* Effect.die('Path resolution failed')
     }
     stage('Stage config')
     const value = yield* Config.String('PLATFORM_PROBE').pipe(
       Effect.provideService(ConfigProvider.ConfigProvider, importProvider),
     )
     if (value !== 'synthetic') {
-      return yield* Effect.die('Config provider failed')
+      yield* Effect.die('Config provider failed')
     }
   })
 
@@ -32,7 +44,7 @@ const requireFailure = <A, E, R>(work: Effect.Effect<A, E, R>, message: string):
   Effect.gen(function* () {
     const result = yield* Effect.result(work)
     if (!Result.isFailure(result)) {
-      return yield* Effect.die(message)
+      yield* Effect.die(message)
     }
   })
 
@@ -66,19 +78,19 @@ const logFixture = Effect.gen(function* () {
   const observed = { diagnostic: '' }
   const stdio = yield* Stdio.Stdio
   const stream = Stream.succeed(`${diagnosticNotice}\n`)
-  const logger = {
-    ...hostConsole,
-    error: (...args: Readonly<unknown[]>): void => {
-      const [message] = args
-      if (Predicate.isString(message)) {
-        observed.diagnostic = message
-      }
-      hostConsole.error(...args)
-    },
+  const recordError = (...args: Readonly<unknown[]>): void => {
+    const [message] = args
+    if (Predicate.isString(message)) {
+      observed.diagnostic = message
+    }
+    hostConsole.error(...args)
   }
+  const logger = new Proxy(hostConsole, {
+    get: (target, property): unknown => (property === 'error' ? recordError : Reflect.get(target, property)),
+  })
   yield* Stream.run(stream, stdio.stderr({ endOnDone: false })).pipe(Effect.provideService(Console.Console, logger))
   if (observed.diagnostic !== `${diagnosticNotice}\n`) {
-    return yield* Effect.die('Diagnostic was not delivered to host logger')
+    yield* Effect.die('Diagnostic was not delivered to host logger')
   }
 })
 
@@ -89,10 +101,9 @@ const verifyRejectedBytes = (bytes: Uint8Array, fixture: string): Effect.Effect<
     const output = Stream.run(testBytes, stdio.stderr())
     const outcome = yield* Effect.result(output)
     if (!Result.isFailure(outcome)) {
-      return yield* Effect.die(`${fixture} UTF-8 diagnostic did not fail`)
-    }
-    if (outcome.failure.reason.module !== 'Stdio') {
-      return yield* Effect.die(`${fixture} UTF-8 diagnostic reported the wrong service`)
+      yield* Effect.die(`${fixture} UTF-8 diagnostic did not fail`)
+    } else if (outcome.failure.reason.module !== 'Stdio') {
+      yield* Effect.die(`${fixture} UTF-8 diagnostic reported the wrong service`)
     }
   })
 
@@ -114,9 +125,15 @@ mount(() => {
   const stdio = NshStdio.unavailable([])
   const probe = Effect.gen(function* () {
     yield* verifyCompositions
-    yield* verifyDefaultServices(status.set)
-    yield* verifyFilesystem(status.set)
-    yield* verifyUnavailableStdio(status.set)
+    yield* verifyDefaultServices((message) => {
+      status.set(message)
+    })
+    yield* verifyFilesystem((message) => {
+      status.set(message)
+    })
+    yield* verifyUnavailableStdio((message) => {
+      status.set(message)
+    })
     yield* verifyDiagnostics
     status.set('Platform probe passed')
   })
@@ -125,7 +142,11 @@ mount(() => {
     Effect.provide(path),
     Effect.provide(NshConfigProvider.layer),
     Effect.provide(stdio),
-    Effect.catchCause((cause) => Effect.sync(() => status.set(`Platform probe failed at ${status()}: ${cause}`))),
+    Effect.catchCause((cause) =>
+      Effect.sync(() => {
+        status.set(`Platform probe failed at ${status()}: ${Cause.pretty(cause)}`)
+      }),
+    ),
   )
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The native fixture mounts before it can start the test workflow.
   Effect.runFork(program)

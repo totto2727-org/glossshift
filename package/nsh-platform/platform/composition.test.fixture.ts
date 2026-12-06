@@ -25,7 +25,7 @@ const verifyInstance = ([cwd, value]: Readonly<[string, string]>): Effect.Effect
       result.config !== value ||
       argument !== value
     ) {
-      return yield* Effect.die('Platform instances shared application state')
+      yield* Effect.die('Platform instances shared application state')
     }
   })
 
@@ -35,7 +35,7 @@ const verifyInvalidCwd = (cwd: string): Effect.Effect<void> =>
     const provider = observation.pipe(Effect.provide(platform))
     const invalid = yield* Effect.exit(provider)
     if (!Exit.isFailure(invalid)) {
-      return yield* Effect.die('Invalid cwd acquired a Path service')
+      yield* Effect.die('Invalid cwd acquired a Path service')
     }
   })
 
@@ -60,7 +60,7 @@ const verifyCustomStdio = Effect.gen(function* () {
   const platform = layer({ cwd: '/custom', stdio: custom })
   yield* outputStandalone.pipe(Effect.provide(platform))
   if (written.text !== 'standalone') {
-    return yield* Effect.die('Custom Stdio layer was not installed')
+    yield* Effect.die('Custom Stdio layer was not installed')
   }
 })
 

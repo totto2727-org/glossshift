@@ -27,7 +27,7 @@ type FixtureRoute = (init?: RequestInit) => Response | Promise<Response>
 export const fixtureFetch =
   (routes: Readonly<Record<string, FixtureRoute>>): typeof fetch =>
   async (request, init) => {
-    const { pathname } = new URL(String(request))
+    const { pathname } = new URL(Predicate.isString(request) || request instanceof URL ? request : request.url)
     const route = routes[pathname]
     if (Predicate.isNullish(route)) {
       throw new UnexpectedFixtureRequest({ message: `Unexpected fixture route: ${pathname}` })
@@ -78,7 +78,7 @@ export const plamoFixtureTokens = (content: string, sourceCount = 1): Readonly<n
   return Array.makeBy(sourceCount, () => plamoSourceId)
 }
 
-export const readTokenRequest = (init?: RequestInit): Promise<typeof TokenRequest.Type> =>
+export const readTokenRequest = async (init?: RequestInit): Promise<typeof TokenRequest.Type> =>
   runTestEffect(decodeTokenRequest(fixtureBody(init)))
 
 export const plamoTokenResponse = async (init?: RequestInit): Promise<Response> => {

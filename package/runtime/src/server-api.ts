@@ -27,6 +27,7 @@ const smallestTokenId = 0
 
 type ServerRequest = Readonly<{ endpoint: string; body?: unknown }>
 
+// oxlint-disable-next-line typescript/promise-function-async -- Invalid origins must throw before a request or promise is created.
 export const serverFetch = (server: LocalServer, options: ServerRequest, signal: AbortSignal): Promise<Response> => {
   const { endpoint, body } = options
   const origin = new URL(server.origin)
@@ -72,8 +73,8 @@ const closeReader = async (reader: ReadableStreamDefaultReader<Uint8Array>): Pro
 
 const readJsonBody = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<unknown> => {
   const decoder = new TextDecoder()
-  const body = { bytes: emptyResponseBytes, text: '' }
-  while (true) {
+  const body = { bytes: emptyResponseBytes, done: false, text: '' }
+  do {
     // oxlint-disable-next-line eslint/no-await-in-loop -- This reader advances only after the preceding chunk is decoded.
     const chunk = await reader.read()
     body.bytes += chunk.value?.byteLength ?? emptyResponseBytes
@@ -81,10 +82,9 @@ const readJsonBody = async (reader: ReadableStreamDefaultReader<Uint8Array>): Pr
       throw inferenceFailed()
     }
     body.text += decoder.decode(chunk.value, { stream: !chunk.done })
-    if (chunk.done) {
-      return JSON.parse(body.text) as unknown
-    }
-  }
+    body.done = chunk.done
+  } while (!body.done)
+  return JSON.parse(body.text) as unknown
 }
 
 const responseJson = async (response: Response): Promise<unknown> => {
@@ -100,7 +100,7 @@ export const serverJson = <A>(
   server: LocalServer,
   request: ServerRequest,
   decodeResponse: (response: unknown) => Effect.Effect<A, Schema.SchemaError>,
-): Effect.Effect<A, TranslationError, never> =>
+): Effect.Effect<A, TranslationError> =>
   Effect.tryPromise({
     catch: inferenceFailed,
     try: async (signal) => {
@@ -122,7 +122,7 @@ export const tokenize = (
   server: LocalServer,
   content: string,
   options: TokenizeOptions,
-): Effect.Effect<number[], TranslationError, never> =>
+): Effect.Effect<number[], TranslationError> =>
   Effect.gen(function* () {
     const { trusted, addSpecial = false } = options
     const value = yield* serverJson(
@@ -185,7 +185,11 @@ type CompletionRequest = Readonly<{
   tokens: Readonly<number[]>
 }>
 
-const completionResponse = (server: LocalServer, request: CompletionRequest, signal: AbortSignal): Promise<Response> =>
+const completionResponse = async (
+  server: LocalServer,
+  request: CompletionRequest,
+  signal: AbortSignal,
+): Promise<Response> =>
   serverFetch(
     server,
     {
@@ -221,18 +225,17 @@ const readEvents = async function* (
   reader: ReadableStreamDefaultReader<Uint8Array>,
 ): AsyncGenerator<string, never, unknown> {
   const decoder = new TextDecoder()
-  const buffer = { pending: '' }
-  while (true) {
+  const buffer = { done: false, pending: '' }
+  do {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Each SSE read follows consumption of the buffered frames.
     const chunk = await reader.read()
     const text = decoder.decode(chunk.value, { stream: !chunk.done })
     const events = splitEvents(buffer.pending, text)
     buffer.pending = events.pending
     yield* events.complete
-    if (chunk.done) {
-      throw inferenceFailed()
-    }
-  }
+    buffer.done = chunk.done
+  } while (!buffer.done)
+  throw inferenceFailed()
 }
 
 const readCompletion = async function* (

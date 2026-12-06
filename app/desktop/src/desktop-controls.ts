@@ -19,9 +19,13 @@ type DesktopBoundary = Readonly<{
 
 const boundary: DesktopBoundary = {
   mainWindow: () => Window.get('main'),
-  quit: () => Application.quit(),
-  setTray: (options) => Tray.set(options),
-  writeText: (text) => Clipboard.writeText(text),
+  quit: () => {
+    Application.quit()
+  },
+  setTray: (options) => {
+    Tray.set(options)
+  },
+  writeText: async (text) => Clipboard.writeText(text),
 }
 type Controls = Pick<NativePorts, 'copy' | 'reveal' | 'hide' | 'quit'>
 
@@ -51,10 +55,12 @@ export const createDesktopControls = (
     copy: (text: string) =>
       Effect.tryPromise({
         catch: () => fault('The text could not be copied.'),
-        try: () => native.writeText(text),
+        try: async () => native.writeText(text),
       }),
     hide: windowAction('hide', 'The translation window could not be hidden.'),
-    quit: sync(() => native.quit(), 'GlossShift could not quit.'),
+    quit: sync(() => {
+      native.quit()
+    }, 'GlossShift could not quit.'),
     reveal: windowAction('focus', 'The translation window could not be revealed.'),
   } satisfies Controls
   const install = Effect.acquireRelease(
@@ -62,7 +68,14 @@ export const createDesktopControls = (
       const lease = {}
       native.setTray({
         icon,
-        menu: [{ label: 'Quit GlossShift', onSelect: () => native.quit() }],
+        menu: [
+          {
+            label: 'Quit GlossShift',
+            onSelect: () => {
+              native.quit()
+            },
+          },
+        ],
         onClick: () => native.mainWindow()?.focus(),
         tooltip: 'GlossShift',
       })

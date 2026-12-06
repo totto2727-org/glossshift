@@ -10,7 +10,7 @@ import { makeTranslateCommand } from './translate.ts'
 
 type TestServices = Layer.Success<typeof NodeServices.layer> | Scope.Scope | Stdio.Stdio
 
-const runTestEffect = <A, E>(
+const runTestEffect = async <A, E>(
   program: Effect.Effect<A, E, TestServices>,
   layer: Layer.Layer<Stdio.Stdio>,
 ): Promise<A> => {

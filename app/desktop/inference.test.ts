@@ -6,7 +6,7 @@ import { Array, ConfigProvider, Effect, FileSystem, Layer, Path, Sink, Stream } 
 import { ChildProcessSpawner } from 'effect/process'
 import { expect, test } from 'nsh/test'
 
-import { server, withFixtureFetch } from './inference-fetch.test.fixture.ts'
+import { fixtureFetch, server, withFixtureFetch } from './inference-fetch.test.fixture.ts'
 import { runTestEffect } from './inference.test.fixture.ts'
 
 test('explicit model configuration does not require an unused HOME variable', async () => {
@@ -84,22 +84,30 @@ test('model utility output quotas fail safely and release the child scope', asyn
 
 test('inference rejects caller-selected non-loopback endpoints before fetching', () => {
   const controller = new AbortController()
-  expect(() =>
-    serverFetch({ key: 'synthetic', origin: 'https://example.invalid' }, { endpoint: '/health' }, controller.signal),
-  ).toThrow('Local translation failed.')
+  expect(() => {
+    void serverFetch(
+      { key: 'synthetic', origin: 'https://example.invalid' },
+      { endpoint: '/health' },
+      controller.signal,
+    )
+  }).toThrow('Local translation failed.')
 })
 
 const splitSseFixture = (text: string): typeof fetch => {
   const bytes = new TextEncoder().encode(text)
-  return async () => {
-    const stream = new ReadableStream({
-      start(controller) {
-        Array.forEach(bytes, (byte) => controller.enqueue(new Uint8Array([byte])))
-        controller.close()
-      },
-    })
-    return new Response(stream)
-  }
+  return fixtureFetch({
+    '/completion': () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          Array.forEach(bytes, (byte) => {
+            controller.enqueue(new Uint8Array([byte]))
+          })
+          controller.close()
+        },
+      })
+      return new Response(stream)
+    },
+  })
 }
 
 const sseFrame = (frame: Readonly<{ content: string; stop: boolean; stop_type?: string }>, separator = '\n'): string =>
@@ -120,17 +128,19 @@ test('bounded SSE handles split UTF-8 and split CRLF without exposing protocol m
 
 const openSseFixture = (frame: string, state: { cancelled: boolean }): typeof fetch => {
   const bytes = new TextEncoder().encode(frame)
-  return async () => {
-    const stream = new ReadableStream({
-      cancel() {
-        state.cancelled = true
-      },
-      start(controller) {
-        controller.enqueue(bytes)
-      },
-    })
-    return new Response(stream)
-  }
+  return fixtureFetch({
+    '/completion': () => {
+      const stream = new ReadableStream({
+        cancel() {
+          state.cancelled = true
+        },
+        start(controller) {
+          controller.enqueue(bytes)
+        },
+      })
+      return new Response(stream)
+    },
+  })
 }
 
 test('truncated inference fails publicly and cancels its reader instead of reporting success', async () => {

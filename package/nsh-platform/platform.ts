@@ -8,7 +8,7 @@ import * as NshFileSystem from './platform/nsh-file-system.ts'
 import * as NshPath from './platform/nsh-path.ts'
 import * as NshStdio from './platform/nsh-stdio.ts'
 
-// oxlint-disable-next-line oxc/no-barrel-file -- The public NSH platform module exposes its named adapter namespaces alongside layer composition.
+// oxlint-disable-next-line oxc/no-barrel-file -- The public NSH platform entry exports the five service namespaces and composes their layers below.
 export * as NshChildProcess from './platform/nsh-child-process.ts'
 export * as NshConfigProvider from './platform/nsh-config-provider.ts'
 export * as NshFileSystem from './platform/nsh-file-system.ts'

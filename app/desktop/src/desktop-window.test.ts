@@ -44,7 +44,13 @@ const fixture = (): WindowFixture => {
       events.push(`bounds:${JSON.stringify(bounds)}`)
     },
   }
-  return { close: () => Option.getOrThrow(MutableRef.get(close))(), events, window }
+  return {
+    close: () => {
+      Option.getOrThrow(MutableRef.get(close))()
+    },
+    events,
+    window,
+  }
 }
 
 test('normal desktop startup sets bounds and retained-close policy before focusing', async () => {

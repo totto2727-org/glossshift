@@ -37,17 +37,14 @@ export const verifyModel = (
   modelPath: string,
   sha256: string,
 ): Effect.Effect<undefined, TranslationError, Path.Path | ChildProcessSpawner.ChildProcessSpawner> =>
-  Effect.gen(function* () {
-    const result = yield* runModelUtility('sha256sum', ['--binary', '--zero', '--', modelPath])
-    if (result.code !== successfulExit) {
-      return yield* Effect.fail(unavailable())
-    }
-    const match = /^(?<digest>[a-f0-9]{64}) [*]/u.exec(result.stdout)
-    const digest = match?.groups?.['digest']
-    if (Predicate.isNullish(digest) || digest !== sha256) {
-      return yield* Effect.fail(integrityMismatch())
-    }
-  })
+  runModelUtility('sha256sum', ['--binary', '--zero', '--', modelPath]).pipe(
+    Effect.filterOrFail((result) => result.code === successfulExit, unavailable),
+    Effect.filterOrFail((result) => {
+      const digest = /^(?<digest>[a-f0-9]{64}) [*]/u.exec(result.stdout)?.groups?.['digest']
+      return Predicate.isString(digest) && digest === sha256
+    }, integrityMismatch),
+    Effect.as(undefined),
+  )
 
 type ModelServices = Path.Path | ChildProcessSpawner.ChildProcessSpawner
 type DownloadServices = ModelServices | FileSystem.FileSystem
@@ -73,7 +70,7 @@ const claimPartial = (files: DownloadPaths): Effect.Effect<void, DownloadFailure
     }
     if ((yield* fs.exists(files.partial)) && (yield* fs.lstat(files.partial)).type !== 'File') {
       yield* fs.remove(files.partial)
-      return yield* Effect.fail(unavailable())
+      yield* Effect.fail(unavailable())
     }
   })
 
@@ -118,13 +115,15 @@ const recoverTransfer = (
       return
     }
     if (failed.code !== unsupportedResumeExit) {
-      return yield* Effect.fail(unavailable())
+      yield* Effect.fail(unavailable())
     }
     const fs = yield* FileSystem.FileSystem
     yield* fs.remove(partial)
     yield* fs.writeFileString(partial, '', { flag: 'wx', mode: privateMode })
     const fresh = yield* transferModel(config.model.uri, partial, false)
-    return yield* fresh.code === successfulExit ? Effect.void : Effect.fail(unavailable())
+    if (fresh.code !== successfulExit) {
+      yield* Effect.fail(unavailable())
+    }
   })
 
 const removeDamagedPartial =

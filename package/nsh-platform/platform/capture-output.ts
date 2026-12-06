@@ -68,7 +68,13 @@ const releaseWriter = (file: string, writer: Writer, lifecycle: WriterLifecycle)
     },
   }).pipe(Effect.orDie)
   // Native exit arrives after its writer task finishes. Interruption still waits before disposal.
-  const disposeAfterExit = Deferred.await(lifecycle.result).pipe(Effect.andThen(Effect.sync(() => writer.dispose())))
+  const disposeAfterExit = Deferred.await(lifecycle.result).pipe(
+    Effect.andThen(
+      Effect.sync(() => {
+        writer.dispose()
+      }),
+    ),
+  )
   return Effect.ensuring(killIfRunning, disposeAfterExit)
 }
 
@@ -109,8 +115,11 @@ export const append = (request: AppendRequest): Effect.Effect<undefined, Platfor
         writer.end()
       },
     })
-    const exit = yield* Deferred.await(result)
-    if (exit.code !== successfulExitCode) {
-      return yield* Effect.fail(platformFailure({ cause: exit, method: 'append', module: 'Stdio', path: file }))
-    }
+    return yield* Deferred.await(result).pipe(
+      Effect.filterOrFail(
+        (exit) => exit.code === successfulExitCode,
+        (exit) => platformFailure({ cause: exit, method: 'append', module: 'Stdio', path: file }),
+      ),
+      Effect.as(undefined),
+    )
   }).pipe(Effect.scoped)

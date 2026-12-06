@@ -6,7 +6,7 @@ import type { SelectionRunner } from './selection-client.ts'
 import { createSelectionClient, readSelectionClient } from './selection-client.ts'
 
 // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
-const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 const response =
   (value: unknown, code = 0): SelectionRunner =>
   () =>

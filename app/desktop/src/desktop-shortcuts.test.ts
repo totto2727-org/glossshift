@@ -1,7 +1,9 @@
-import { Predicate, Deferred, Effect, Exit, Fiber, MutableHashMap, MutableRef, Option, Scope, Stream } from 'effect'
+import { Predicate, Deferred, Effect, Exit, Fiber, MutableRef, Option, Scope, Stream } from 'effect'
 import { expect, test } from 'nsh/test'
 
 import type { DesktopConfiguration } from './desktop-settings.ts'
+import { shortcutFixture } from './desktop-shortcuts.test.fixture.ts'
+import type { ShortcutFixture } from './desktop-shortcuts.test.fixture.ts'
 import { connectDesktopShortcuts, normalizeShortcut } from './desktop-shortcuts.ts'
 import type { ShortcutBoundary } from './desktop-shortcuts.ts'
 import type { NativeCommand, NativeCommands } from './domain.ts'
@@ -13,35 +15,9 @@ const configuration: DesktopConfiguration = {
   shortcuts: [{ keys: 'Ctrl+Super+KeyJ', target_language: 'ja' }],
   window: { height: 360, min_height: 180, min_width: 320, width: 560 },
 }
-const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
+const run = async <A, E>(effect: Effect.Effect<A, E>): Promise<A> =>
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The native test runner or its injected host callback executes the Effect here.
   Effect.runPromise(effect.pipe(Effect.timeout('5 seconds')))
-interface ShortcutFixture {
-  boundary: ShortcutBoundary
-  events: Readonly<string[]>
-  press: () => void
-}
-
-const fixture = (): ShortcutFixture => {
-  const callbacks = MutableHashMap.empty<string, () => void>()
-  const events: string[] = []
-  return {
-    boundary: {
-      register: async (key, onPress) => {
-        events.push(`register:${key}`)
-        MutableHashMap.set(callbacks, key, onPress)
-        return true
-      },
-      unregister: (key) => {
-        events.push(`unregister:${key}`)
-        MutableHashMap.remove(callbacks, key)
-      },
-    },
-    events,
-    press: () => Option.getOrThrow(MutableHashMap.get(callbacks, 'cmd+ctrl+j'))(),
-  }
-}
-
 type Captured = ReturnType<typeof NativeCommands.Captured>
 
 const capturedCommand = (result: Option.Option<NativeCommand>): Captured => {
@@ -68,7 +44,7 @@ test('legacy key codes and equivalent modifier spellings normalize to one NSH sh
 })
 
 test('standard shortcut captures only on demand and preserves the source in a namespaced command', async () => {
-  const testContext = fixture()
+  const testContext = shortcutFixture()
   const captures = MutableRef.make(0)
   const source = '# synthetic\n'
   const capture = Effect.sync(() => {
@@ -119,7 +95,7 @@ const verifyReplacement = (context: ShortcutFixture): Effect.Effect<Captured, Fa
   })
 
 test('replacement shortcut capture interrupts the pending capture rather than revealing stale selection', async () => {
-  const verify = Effect.scoped(verifyReplacement(fixture()))
+  const verify = Effect.scoped(verifyReplacement(shortcutFixture()))
   const result = await run(verify)
   expect(result.text).toBe('replacement source')
 })
@@ -132,7 +108,7 @@ const openShortcut =
     )
 
 test('old desktop scope cannot unregister a newly replaced shortcut', async () => {
-  const testContext = fixture()
+  const testContext = shortcutFixture()
   const open = openShortcut(testContext.boundary)
   const verify = Effect.scoped(
     Effect.gen(function* () {
@@ -152,7 +128,7 @@ test('old desktop scope cannot unregister a newly replaced shortcut', async () =
 })
 
 test('duplicate shortcut aliases fail publicly and roll back registered resources', async () => {
-  const testContext = fixture()
+  const testContext = shortcutFixture()
   const duplicate = {
     ...configuration,
     shortcuts: [...configuration.shortcuts, { keys: 'Command+Control+j', target_language: 'en' }],
@@ -161,4 +137,14 @@ test('duplicate shortcut aliases fail publicly and roll back registered resource
   const result = await run(Effect.flip(scoped))
   expect(Predicate.isTagged('ActionRequired')(result)).toBe(true)
   expect(testContext.events).toEqual(['register:cmd+ctrl+j', 'unregister:cmd+ctrl+j'])
+})
+
+test('a denied native shortcut grant fails setup without activating a callback', async () => {
+  const context = shortcutFixture(Promise.resolve(false))
+  const setup = Effect.scoped(connectDesktopShortcuts(configuration, Effect.succeed('synthetic'), context.boundary))
+  const failure = await run(Effect.flip(setup))
+  expect(Predicate.isTagged('ActionRequired')(failure)).toBe(true)
+  expect(() => {
+    context.press()
+  }).toThrow()
 })

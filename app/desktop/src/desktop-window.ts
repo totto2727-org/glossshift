@@ -15,11 +15,19 @@ const currentWindow = (): MainWindow | null => {
   return Predicate.isNullish(window)
     ? window
     : {
-        focus: () => window.focus(),
-        hide: () => window.hide(),
+        focus: () => {
+          window.focus()
+        },
+        hide: () => {
+          window.hide()
+        },
         onClose: (listener) => window.on('closePress', listener),
-        set: (attributes) => window.set(attributes),
-        setBounds: (bounds) => window.setBounds(bounds),
+        set: (attributes) => {
+          window.set(attributes)
+        },
+        setBounds: (bounds) => {
+          window.setBounds(bounds)
+        },
       }
 }
 const unavailable = (): Fault =>
@@ -56,10 +64,19 @@ export const installDesktopWindow = (
       },
     })
     yield* Effect.acquireRelease(
-      Effect.try({ catch: unavailable, try: () => window.onClose(() => window.hide()) }),
+      Effect.try({
+        catch: unavailable,
+        try: () =>
+          window.onClose(() => {
+            window.hide()
+          }),
+      }),
       (stop) => Effect.sync(stop),
     )
-    if (!background) {
-      yield* Effect.try({ catch: unavailable, try: () => window.focus() })
-    }
+    return yield* Effect.try({
+      catch: unavailable,
+      try: () => {
+        window.focus()
+      },
+    }).pipe(Effect.when(Effect.succeed(!background)), Effect.as(undefined))
   })

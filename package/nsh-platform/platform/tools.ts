@@ -21,9 +21,9 @@ export type RunTool = ReturnType<typeof make>
  */
 export const make =
   (
-    executable?: string | undefined,
-  ): ((tool: Tool, args: Readonly<string[]>) => Effect.Effect<string, PlatformError.PlatformError, never>) =>
-  (tool: Tool, args: Readonly<string[]>): Effect.Effect<string, PlatformError.PlatformError, never> =>
+    executable?: string,
+  ): ((tool: Tool, args: Readonly<string[]>) => Effect.Effect<string, PlatformError.PlatformError>) =>
+  (tool: Tool, args: Readonly<string[]>): Effect.Effect<string, PlatformError.PlatformError> =>
     Effect.gen(function* () {
       if (Predicate.isNullish(executable)) {
         return yield* Effect.fail(unsupported('FileSystem', `${tool}: coreutils executable is unavailable`))
@@ -39,7 +39,7 @@ export const make =
       }
       const result = yield* Effect.tryPromise({
         catch: (cause) => failure(tool, '', cause),
-        try: () => run(executable, [`--coreutils-prog=${tool}`, ...args], { timeoutMs: 30_000 }),
+        try: async () => run(executable, [`--coreutils-prog=${tool}`, ...args], { timeoutMs: 30_000 }),
       })
       if (result.code !== successfulExit) {
         return yield* Effect.fail(

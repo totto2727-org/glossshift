@@ -38,7 +38,9 @@ test('publisher chat templates keep source inert and add tokenizer-required BOS 
       [1, 4, 7, 4],
     ])
     expect(fixture.markers).toHaveLength(2)
-    Array.forEach(fixture.markers, (marker) => expect(source).not.toContain(marker))
+    Array.forEach(fixture.markers, (marker) => {
+      expect(source).not.toContain(marker)
+    })
     const sourceRequests = Array.filter(fixture.requests, (request) => request.content === source)
     expect(Array.some(sourceRequests, (request) => request.parse_special)).toBe(false)
   })
@@ -114,7 +116,7 @@ const generationFixtureFetch = (observed: GenerationObservations): typeof fetch 
     },
   })
 
-const verifyGenerations = (
+const verifyGenerations = async (
   observed: GenerationObservations,
   full: LocalConfig,
   prompt: Effect.Success<ReturnType<typeof makePrompt>>,
@@ -133,7 +135,7 @@ const verifyGenerations = (
     ),
   )
 
-const verifyFullPrompts = (
+const verifyFullPrompts = async (
   observed: GenerationObservations,
   full: LocalConfig,
   prompt: Effect.Success<ReturnType<typeof makePrompt>>,
@@ -173,7 +175,9 @@ test('chunked token validation rejects invalid tokens beyond the first batch', a
   try {
     const verify = Effect.forEach(invalid, (token) =>
       Effect.gen(function* () {
-        globalThis.fetch = async () => Response.json({ tokens: [...Array.makeBy(1024, () => 3), token] })
+        globalThis.fetch = fixtureFetch({
+          '/tokenize': () => Response.json({ tokens: [...Array.makeBy(1024, () => 3), token] }),
+        })
         return yield* Effect.flip(tokenize(server, 'Synthetic source', { trusted: false }))
       }),
     )
@@ -200,7 +204,7 @@ test('SSE rejects both context truncation and exhausted prediction budgets', asy
   try {
     const verify = Effect.forEach(frames, (frame) =>
       Effect.gen(function* () {
-        globalThis.fetch = async () => new Response(`data: ${JSON.stringify(frame)}\n\n`)
+        globalThis.fetch = fixtureFetch({ '/completion': () => new Response(`data: ${JSON.stringify(frame)}\n\n`) })
         return yield* completionFailure(1)
       }),
     )
@@ -219,12 +223,14 @@ test('SSE rejects unbounded frames and transport EOF without a successful termin
   try {
     const verify = Effect.forEach(['', 'x'.repeat(1_048_577)], (text) =>
       Effect.gen(function* () {
-        globalThis.fetch = async () => new Response(text)
+        globalThis.fetch = fixtureFetch({ '/completion': () => new Response(text) })
         return yield* completionFailure(8)
       }),
     )
     const failures = await runTestEffect(verify)
-    Array.forEach(failures, (failure) => expect(failure).toMatchObject({ code: 'InferenceFailed' }))
+    Array.forEach(failures, (failure) => {
+      expect(failure).toMatchObject({ code: 'InferenceFailed' })
+    })
   } finally {
     globalThis.fetch = original
   }

@@ -51,7 +51,11 @@ const usePopupConnection = (
       const instance = yield* createController(connection.ports, guidance)
       controller.set(Option.some(instance))
       yield* instance.snapshots.pipe(
-        Stream.runForEach((snapshot) => Effect.sync(() => state.set(snapshot))),
+        Stream.runForEach((snapshot) =>
+          Effect.sync(() => {
+            state.set(snapshot)
+          }),
+        ),
         Effect.forkScoped,
       )
       yield* Stream.runForEach(connection.commands, handleCommands(instance))
@@ -59,10 +63,14 @@ const usePopupConnection = (
     }),
   ).pipe(
     Effect.catchTag('ActionRequired', (fault) =>
-      Effect.sync(() => state.update((previous) => fail(previous, fault.message))),
+      Effect.sync(() => {
+        state.update((previous) => fail(previous, fault.message))
+      }),
     ),
     Effect.catchDefect(() =>
-      Effect.sync(() => state.update((previous) => fail(previous, 'GlossShift could not start its native service.'))),
+      Effect.sync(() => {
+        state.update((previous) => fail(previous, 'GlossShift could not start its native service.'))
+      }),
     ),
   )
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The NSH component starts its scoped workflow when the view mounts.
@@ -85,11 +93,21 @@ const usePopupConnection = (
 const createPopupActions = (
   dispatch: Dispatch,
 ): Pick<PopupViewProps, 'cancel' | 'copy' | 'hide' | 'quit' | 'setMode'> => ({
-  cancel: () => dispatch((controller) => controller.cancel),
-  copy: (pane) => dispatch((controller) => controller.copy(pane)),
-  hide: () => dispatch((controller) => controller.hide),
-  quit: () => dispatch((controller) => controller.quit),
-  setMode: (mode) => dispatch((controller) => controller.setMode(mode)),
+  cancel: () => {
+    dispatch((controller) => controller.cancel)
+  },
+  copy: (pane) => {
+    dispatch((controller) => controller.copy(pane))
+  },
+  hide: () => {
+    dispatch((controller) => controller.hide)
+  },
+  quit: () => {
+    dispatch((controller) => controller.quit)
+  },
+  setMode: (mode) => {
+    dispatch((controller) => controller.setMode(mode))
+  },
 })
 
 export const Application = (
@@ -108,12 +126,16 @@ export const Application = (
       submenu: [
         {
           label: 'Copy translation',
-          onSelect: () => actions.copy('Translation'),
+          onSelect: () => {
+            actions.copy('Translation')
+          },
           shortcut: 'mod+c',
         },
         {
           label: 'Copy source',
-          onSelect: () => actions.copy('Source'),
+          onSelect: () => {
+            actions.copy('Source')
+          },
           shortcut: 'mod+shift+c',
         },
       ],
@@ -123,8 +145,10 @@ export const Application = (
       submenu: [{ label: 'Close window', onSelect: actions.hide, shortcut: 'mod+w' }],
     },
   ])
-  // oxlint-disable-next-line unicorn/no-null -- NSH Menu.setApplicationMenu(null) removes the native application menu.
-  cleanup(() => Menu.setApplicationMenu(null))
+  cleanup(() => {
+    // oxlint-disable-next-line unicorn/no-null -- NSH Menu.setApplicationMenu(null) removes the native application menu.
+    Menu.setApplicationMenu(null)
+  })
 
   return (
     <PopupView

@@ -181,12 +181,12 @@ const validateServer = (server: LocalServer, config: LocalConfig): Effect.Effect
   Effect.gen(function* () {
     const properties = yield* serverJson(server, { endpoint: '/props' }, decodeServerProperties)
     if (config.model.prompt === 'plamo' && properties.bos_token !== '<|plamo:bos|>') {
-      return yield* Effect.fail(
+      yield* Effect.fail(
         new TranslationError({ code: 'InvalidConfig', message: 'The PFML3 prompt requires a PLaMo 3 GGUF model.' }),
       )
     }
     if (config.model.prompt === 'chat' && String.isEmpty(properties.chat_template.trim())) {
-      return yield* Effect.fail(
+      yield* Effect.fail(
         new TranslationError({ code: 'InvalidConfig', message: 'The GGUF model requires a chat template.' }),
       )
     }
@@ -198,7 +198,7 @@ const validateServer = (server: LocalServer, config: LocalConfig): Effect.Effect
       model.meta.n_ctx_train < config.contextSize ||
       model.meta.n_ctx < config.contextSize
     ) {
-      return yield* Effect.fail(
+      yield* Effect.fail(
         new TranslationError({
           code: 'InvalidConfig',
           message: 'The configured context exceeds the GGUF model context limit.',

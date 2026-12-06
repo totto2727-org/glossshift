@@ -8,7 +8,7 @@ class InvalidWorkingDirectory extends Data.TaggedError('InvalidWorkingDirectory'
  * @param {string} directory Absolute directory for path resolution.
  * @returns {Layer.Layer} The NSH Path layer.
  */
-export const make = (directory: string): Layer.Layer<Path.Path, never, never> =>
+export const make = (directory: string): Layer.Layer<Path.Path> =>
   Layer.effect(
     Path.Path,
     Effect.gen(function* () {

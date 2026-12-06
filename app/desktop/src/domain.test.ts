@@ -37,7 +37,9 @@ test('popup domain concatenates deltas and rejects all events after completion',
     TranslationEvents.Finished({ id: first }),
     TranslationEvents.Failed({ id: first, message: 'late' }),
   ]
-  Array.forEach(late, (event) => expect(acceptEvent(complete, event)).toBe(complete))
+  Array.forEach(late, (event) => {
+    expect(acceptEvent(complete, event)).toBe(complete)
+  })
 })
 
 test('popup domain newer requests invalidate old capture and stream events', () => {

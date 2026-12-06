@@ -75,7 +75,10 @@ const execute: SelectionRunner = (command, argument) =>
     Effect.gen(function* () {
       const child = yield* Effect.acquireRelease(
         Effect.try({ catch: unavailable, try: () => spawn(command, [argument], { timeoutMs: helperTimeoutMs }) }),
-        (handle) => Effect.try(() => handle.kill()).pipe(Effect.ignore),
+        (handle) =>
+          Effect.try(() => {
+            handle.kill()
+          }).pipe(Effect.ignore),
       )
       return yield* Effect.callback<Readonly<{ code: number | null; stdout: string }>, Fault>((resume) => {
         const stdout = MutableRef.make('')

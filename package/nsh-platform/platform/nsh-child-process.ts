@@ -5,6 +5,7 @@ import type { ChildProcess as NativeChild, ExitResult } from 'process'
 
 import {
   Predicate,
+  String,
   Array,
   Cause,
   Deferred,
@@ -101,7 +102,8 @@ const validateCommand = (
   command: ChildProcess.Command,
 ): Effect.Effect<ChildProcess.StandardCommand, PlatformError.PlatformError> =>
   !Predicate.isTagged('StandardCommand')(command) ||
-  command.options.shell ||
+  command.options.shell === true ||
+  (Predicate.isString(command.options.shell) && String.isNonEmpty(command.options.shell)) ||
   !Predicate.isNullish(command.options.additionalFds)
     ? denied('pipelines, shell, or extra descriptors')
     : validateOptions(command.options).pipe(Effect.as(command))
@@ -134,7 +136,9 @@ const releaseChild = (name: string, child: NativeChild, state: ProcessState): Ef
   Effect.gen(function* () {
     yield* killRunning(name, child, state.running).pipe(Effect.ignore)
     yield* Deferred.await(state.actualExit)
-    yield* Effect.sync(() => child.dispose())
+    yield* Effect.sync(() => {
+      child.dispose()
+    })
   })
 
 const startChild = (command: ChildProcess.StandardCommand): Effect.Effect<NativeChild, PlatformError.PlatformError> =>
@@ -173,8 +177,12 @@ const observeOutput = (child: NativeChild, options: ChildProcess.CommandOptions,
       child.kill()
     }
   }
-  child.on('stdout', (text) => observe('stdout', state.stdout, text))
-  child.on('stderr', (text) => observe('stderr', state.stderr, text))
+  child.on('stdout', (text) => {
+    observe('stdout', state.stdout, text)
+  })
+  child.on('stderr', (text) => {
+    observe('stderr', state.stderr, text)
+  })
 }
 
 const observeExit = (name: string, state: ProcessState, result: ExitResult): void => {
@@ -223,7 +231,9 @@ const spawnChild = (
       releaseChild(command.command, nativeChild, state),
     )
     observeOutput(child, command.options, state)
-    child.on('exit', (result) => observeExit(command.command, state, result))
+    child.on('exit', (result) => {
+      observeExit(command.command, state, result)
+    })
     return handleFor(child, command.command, state)
   })
 

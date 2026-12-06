@@ -10,7 +10,7 @@ export const config: LocalConfig = {
   sourceLanguage: 'auto',
 }
 
-export const runTestEffect = <A, E>(program: Effect.Effect<A, E>): Promise<A> =>
+export const runTestEffect = async <A, E>(program: Effect.Effect<A, E>): Promise<A> =>
   // oxlint-disable-next-line rules/no-effect-runtime-run -- This is the boundary where the test runner executes the Effect program.
   Effect.runPromise(program)
 

@@ -30,17 +30,17 @@ const remove = (
   options?: Readonly<{ recursive?: boolean | undefined; force?: boolean | undefined }>,
 ): Effect.Effect<void, PlatformError.PlatformError> => {
   const operation = Effect.gen(function* () {
-    const entry = yield* call('remove', path, () => native.lstat(path))
+    const entry = yield* call('remove', path, async () => native.lstat(path))
     if (!entry.isDirectory()) {
-      return yield* call('remove', path, () => native.unlink(path))
+      return yield* call('remove', path, async () => native.unlink(path))
     }
-    if (options?.recursive) {
-      const entries = yield* call('remove', path, () => native.readdir(path))
+    if (options?.recursive === true) {
+      const entries = yield* call('remove', path, async () => native.readdir(path))
       yield* Effect.forEach(entries, (name) => remove(`${path}/${name}`, options), { discard: true })
     }
-    yield* call('remove', path, () => native.rmdir(path))
+    return yield* call('remove', path, async () => native.rmdir(path))
   })
-  return options?.force
+  return options?.force === true
     ? operation.pipe(
         Effect.catchIf(
           (error) => Predicate.isTagged('NotFound')(error.reason),
@@ -60,32 +60,32 @@ const modeRadix = 8
 const access =
   (runTool: RunTool): FileSystem.FileSystem['access'] =>
   (path, options) =>
-    options?.readable || options?.writable
+    options?.readable === true || options?.writable === true
       ? runTool('test', [
-          ...(options.readable ? ['-r', path] : ['-e', path]),
-          ...(options.writable ? ['-a', '-w', path] : []),
+          ...(options.readable === true ? ['-r', path] : ['-e', path]),
+          ...(options.writable === true ? ['-a', '-w', path] : []),
         ]).pipe(Effect.asVoid)
-      : call('access', path, () => native.stat(path)).pipe(Effect.asVoid)
+      : call('access', path, async () => native.stat(path)).pipe(Effect.asVoid)
 
 const makeDirectory =
   (runTool: RunTool): FileSystem.FileSystem['makeDirectory'] =>
   (path, options) =>
     Predicate.isNotNullish(options?.mode)
       ? runTool('mkdir', [
-          ...(options.recursive ? ['-p'] : []),
+          ...(options.recursive === true ? ['-p'] : []),
           '-m',
           options.mode.toString(modeRadix),
           '--',
           path,
         ]).pipe(Effect.asVoid)
-      : call('makeDirectory', path, () => native.mkdir(path, { recursive: options?.recursive ?? false }))
+      : call('makeDirectory', path, async () => native.mkdir(path, { recursive: options?.recursive ?? false }))
 
 const readDirectoryEntries: FileSystem.FileSystem['readDirectoryEntries'] = (path) =>
-  call('readDirectoryEntries', path, () => native.readdir(path)).pipe(
+  call('readDirectoryEntries', path, async () => native.readdir(path)).pipe(
     Effect.flatMap((names) =>
       Effect.forEach(names, (name) => {
         const child = `${path}/${name}`
-        return call('readDirectoryEntries', child, () => native.lstat(child)).pipe(
+        return call('readDirectoryEntries', child, async () => native.lstat(child)).pipe(
           Effect.map((entry) => ({ name, type: nativeType(entry) })),
         )
       }),
@@ -130,13 +130,15 @@ export const make = (platformOptions: Options = {}): FileSystem.FileSystem => {
       Effect.acquireRelease(secure.temp(false, options), (path) => remove(path, { force: true }).pipe(Effect.orDie)),
     open: () => deny('open'),
     readDirectory: (path, options) =>
-      options?.recursive ? deny('readDirectory recursive') : call('readDirectory', path, () => native.readdir(path)),
+      options?.recursive === true
+        ? deny('readDirectory recursive')
+        : call('readDirectory', path, async () => native.readdir(path)),
     readDirectoryEntries,
-    readFile: (path) => call('readFile', path, () => native.readFile(path)),
-    readLink: (path) => call('readLink', path, () => native.readlink(path)),
+    readFile: (path) => call('readFile', path, async () => native.readFile(path)),
+    readLink: (path) => call('readLink', path, async () => native.readlink(path)),
     realPath: realPath(runTool),
     remove,
-    rename: (from, to) => call('rename', from, () => native.rename(from, to)),
+    rename: (from, to) => call('rename', from, async () => native.rename(from, to)),
     stat: (path) => stat(path, true),
     symlink: (from, to) => runTool('ln', ['-s', '-T', '--', from, to]).pipe(Effect.asVoid),
     truncate: () => deny('truncate'),
@@ -146,5 +148,5 @@ export const make = (platformOptions: Options = {}): FileSystem.FileSystem => {
   })
 }
 
-export const layer = (options: Options = {}): Layer.Layer<FileSystem.FileSystem, never, never> =>
+export const layer = (options: Options = {}): Layer.Layer<FileSystem.FileSystem> =>
   Layer.succeed(FileSystem.FileSystem, make(options))

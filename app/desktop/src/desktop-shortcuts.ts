@@ -90,7 +90,7 @@ const registerShortcut = (
     const lease = yield* leaseShortcut(key, boundary)
     const registered = yield* Effect.tryPromise({
       catch: fault,
-      try: () =>
+      try: async () =>
         boundary.register(key, () => {
           if (ownsShortcut(key, lease)) {
             activate()
@@ -98,7 +98,7 @@ const registerShortcut = (
         }),
     })
     if (!registered) {
-      return yield* Effect.fail(fault())
+      yield* Effect.fail(fault())
     }
   })
 
@@ -143,7 +143,7 @@ export const connectDesktopShortcuts = (
       Effect.gen(function* () {
         const key = normalizeShortcut(shortcut.keys)
         if (HashSet.has(configured, key)) {
-          return yield* Effect.fail(fault())
+          yield* Effect.fail(fault())
         }
         yield* registerShortcut(
           key,
