@@ -114,7 +114,9 @@ const lazyModel = (
         }
         const allocation = yield* Scope.make()
         const start = loadModel(config).pipe(
+          // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
           Effect.provideService(Scope.Scope, allocation),
+          // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
           Effect.provideContext(environment),
         )
         const loaded = yield* restore(start).pipe(Effect.exit)

@@ -1,8 +1,8 @@
 import { NodeServices } from '@effect/platform-node'
+import { describe, expect, test } from '@effect/vitest'
 import { Predicate, Effect, FileSystem, Path, Sink, Stdio, Stream } from 'effect'
 import type { Layer, Scope } from 'effect'
 import { CliOutput, Command } from 'effect/cli'
-import { describe, expect, test } from 'vite-plus/test'
 
 import { runCli } from '#cli/program.ts'
 
@@ -14,7 +14,12 @@ const runTestEffect = async <A, E>(
   program: Effect.Effect<A, E, TestServices>,
   layer: Layer.Layer<Stdio.Stdio>,
 ): Promise<A> => {
-  const scoped = Effect.scoped(program).pipe(Effect.provide(layer), Effect.provide(NodeServices.layer))
+  const scoped = Effect.scoped(program).pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides the test layer for CLI translation commands.
+    Effect.provide(layer),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides NodeServices for the CLI command test.
+    Effect.provide(NodeServices.layer),
+  )
   // oxlint-disable-next-line rules/no-effect-runtime-run -- The Vitest callback executes the complete native CLI program.
   return Effect.runPromise(scoped)
 }
@@ -89,6 +94,7 @@ describe('cli option validation', () => {
     { args: ['a.md', '--lang', 'ja', '--unexpected'], message: 'Help requested' },
   ])('rejects missing, conflicting, duplicate or invalid declarative options $args', async ({ args, message }) => {
     const { layer } = capture()
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     const output = Effect.provideService(CliOutput.Presenter, { present: () => Effect.void })
     const program = runFixture(args).pipe(output)
     await expect(runTestEffect(program, layer)).rejects.toThrow(message)
@@ -105,6 +111,7 @@ describe('cli path and stdout handling', () => {
       const source = path.join(directory, '-document.md')
       yield* fs.writeFileString(source, 'Literal input')
       yield* runFixture(['-l', 'zh-Hant', '-f', '--', '-document.md']).pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
         Effect.provideService(Path.Path, {
           ...path,
           resolve: (...segments) => path.resolve(directory, ...segments),

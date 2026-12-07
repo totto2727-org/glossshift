@@ -150,7 +150,7 @@ const startChild = (command: ChildProcess.StandardCommand): Effect.Effect<Native
       )
       const { cwd } = command.options
       return spawn(command.command, args, {
-        ...(Predicate.isNullish(cwd) ? {} : { cwd }),
+        ...(Predicate.isNullish(cwd) ? undefined : { cwd }),
         stdin: 'null',
       })
     },

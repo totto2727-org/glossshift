@@ -23,7 +23,9 @@ export const runCli = (args: Readonly<string[]>): ReturnType<typeof executeTrans
       ).pipe(Effect.orDie)
     }
     return yield* executeTranslation(Array.isReadonlyArrayEmpty(args) ? ['--help'] : args).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
       Effect.provideService(CliOutput.Presenter, { present }),
+      // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
       Effect.provideService(CliConfig.CliConfig, {
         builtIns: [GlobalFlag.Help, { ...GlobalFlag.Version, flag: versionFlag }],
       }),

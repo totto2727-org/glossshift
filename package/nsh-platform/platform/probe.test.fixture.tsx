@@ -33,6 +33,7 @@ const verifyDefaultServices = (stage: ShowStage): Effect.Effect<void, Config.Con
     }
     stage('Stage config')
     const value = yield* Config.String('PLATFORM_PROBE').pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provideService(ConfigProvider.ConfigProvider, importProvider),
     )
     if (value !== 'synthetic') {
@@ -88,6 +89,7 @@ const logFixture = Effect.gen(function* () {
   const logger = new Proxy(hostConsole, {
     get: (target, property): unknown => (property === 'error' ? recordError : Reflect.get(target, property)),
   })
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   yield* Stream.run(stream, stdio.stderr({ endOnDone: false })).pipe(Effect.provideService(Console.Console, logger))
   if (observed.diagnostic !== `${diagnosticNotice}\n`) {
     yield* Effect.die('Diagnostic was not delivered to host logger')
@@ -138,9 +140,13 @@ mount(() => {
     status.set('Platform probe passed')
   })
   const program = probe.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provide(fs),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provide(path),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provide(NshConfigProvider.layer),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provide(stdio),
     Effect.catchCause((cause) =>
       Effect.sync(() => {

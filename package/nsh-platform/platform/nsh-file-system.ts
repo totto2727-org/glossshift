@@ -107,10 +107,10 @@ const realPath =
   (path) =>
     runTool('realpath', ['--zero', '-e', '--', path]).pipe(Effect.flatMap(readResolvedPath))
 
-export const make = (platformOptions: Options = {}): FileSystem.FileSystem => {
-  const runTool = tools.make(platformOptions.coreutils)
+export const make = (platformOptions?: Options): FileSystem.FileSystem => {
+  const runTool = tools.make(platformOptions?.coreutils)
   const stat = metadata.make(runTool)
-  const secure = secureFiles.make({ runTool, temporaryDirectory: platformOptions.temporaryDirectory })
+  const secure = secureFiles.make({ runTool, temporaryDirectory: platformOptions?.temporaryDirectory })
   return FileSystem.make({
     access: access(runTool),
     chmod: secure.chmod,
@@ -148,5 +148,5 @@ export const make = (platformOptions: Options = {}): FileSystem.FileSystem => {
   })
 }
 
-export const layer = (options: Options = {}): Layer.Layer<FileSystem.FileSystem> =>
+export const layer = (options?: Options): Layer.Layer<FileSystem.FileSystem> =>
   Layer.succeed(FileSystem.FileSystem, make(options))

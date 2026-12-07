@@ -16,8 +16,11 @@ test('explicit model configuration does not require an unused HOME variable', as
   })
   const provider = ConfigProvider.fromEnvRecord({ GLOSSSHIFT_CONFIG: '/synthetic/local.json' })
   const config = loadConfig.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provideService(FileSystem.FileSystem, fs),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provideService(ConfigProvider.ConfigProvider, provider),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     Effect.provide(Path.layer),
   )
   const result = await runTestEffect(config)
@@ -64,6 +67,7 @@ const utilityFixture = (stdout: string): UtilityFixture => {
 test('model verification uses a scoped external digest without requiring FileSystem reads', async () => {
   const digest = 'a'.repeat(64)
   const fixture = utilityFixture(`${digest} */synthetic/model.gguf\0`)
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   const verify = verifyModel('/synthetic/model.gguf', digest).pipe(Effect.provide(fixture.layer))
   await runTestEffect(verify)
   expect(fixture.released()).toBe(true)
@@ -75,6 +79,7 @@ test('model utility output quotas fail safely and release the child scope', asyn
     runModelUtility('sha256sum', []).pipe(
       Effect.as('unexpected success'),
       Effect.catch((error) => Effect.succeed(error.code)),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(fixture.layer),
     ),
   )

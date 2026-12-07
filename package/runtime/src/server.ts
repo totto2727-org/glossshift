@@ -66,14 +66,15 @@ const serverKey = Effect.gen(function* () {
     .writeFileString(keyFile, `${key}\n`, { flag: 'wx', mode: privateKeyMode })
     .pipe(Effect.mapError(unavailable))
   return { key, keyFile }
+  // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
 }).pipe(Effect.provide(SecureRandom.layerWebCrypto))
 
 const serverEnvironment = Effect.gen(function* () {
   const home = yield* Config.option(Config.String('HOME'))
   const temporary = yield* Config.option(Config.String('TMPDIR'))
   return {
-    ...(Option.isSome(home) ? { HOME: home.value } : {}),
-    ...(Option.isSome(temporary) ? { TMPDIR: temporary.value } : {}),
+    ...(Option.isSome(home) ? { HOME: home.value } : undefined),
+    ...(Option.isSome(temporary) ? { TMPDIR: temporary.value } : undefined),
   }
 })
 

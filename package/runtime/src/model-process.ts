@@ -32,7 +32,6 @@ export const runModelUtility = (
       }
       const commandArgs = tool === 'sha256sum' ? ['--coreutils-prog=sha256sum', ...args] : args
       const child = yield* ChildProcess.make(executable, commandArgs, {
-        env: {},
         extendEnv: true,
         stderr: 'pipe',
         stdin: 'ignore',

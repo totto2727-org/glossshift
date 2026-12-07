@@ -162,6 +162,7 @@ test('Effect controller initializes through an injected service layer with no na
     Effect.scoped(
       Effect.gen(function* () {
         const testContext = yield* fixture()
+        // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
         const controller = yield* controllerFromNative.pipe(Effect.provide(Layer.succeed(Native, testContext.ports)))
         return yield* controller.snapshot
       }),

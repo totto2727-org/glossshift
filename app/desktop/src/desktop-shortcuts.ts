@@ -68,6 +68,7 @@ const ownsShortcut = (key: string, lease: object): boolean =>
 const leaseShortcut = (key: string, boundary: ShortcutBoundary): Effect.Effect<object, never, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.sync(() => {
+      // oxlint-disable-next-line rules/no-empty-object -- Unique object identity serves as an opaque shortcut ownership lease token.
       const marker = {}
       MutableHashMap.set(owners, key, marker)
       return marker

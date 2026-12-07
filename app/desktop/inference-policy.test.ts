@@ -109,6 +109,7 @@ test('invalid selections and unsafe explicit overrides fail without falling back
 const customModel = { prompt: 'chat', sha256: 'a'.repeat(64), uri: 'file:///synthetic/custom.gguf' }
 
 const verifyMissingContext = Effect.forEach(
+  // oxlint-disable-next-line rules/no-empty-object -- Test fixture exercises the empty overrides case.
   [{}, { maxTokens: 512 }],
   (overrides) =>
     Effect.gen(function* () {
@@ -173,6 +174,7 @@ test('configuration rejects invalid artifacts, relative cache paths and unsafe t
     { ...config, model: { ...defaultModel, uri: 'https://user:secret@example.invalid/model.gguf' } },
   ]
   const programs = Effect.forEach(inputs, (input) => Effect.flip(validateConfig(input)))
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   const failures = await runTestEffect(programs.pipe(Effect.provide(Path.layer)))
   const codes = Array.map(failures, (failure) => failure.code)
   expect(codes).toEqual(Array.replicate('InvalidConfig', inputs.length))

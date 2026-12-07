@@ -56,6 +56,7 @@ const absolute = (value: string): Effect.Effect<string, AutostartError, Path.Pat
 const agentFor = (app: string, xdg: Option.Option<string>): Effect.Effect<AgentPlist, AutostartError, Path.Path> =>
   Effect.gen(function* () {
     yield* absolute(app)
+    // oxlint-disable-next-line rules/no-empty-object -- LaunchAgent plist expects an EnvironmentVariables dictionary object.
     const environment = Option.isSome(xdg) ? { XDG_CONFIG_HOME: yield* absolute(xdg.value) } : {}
     return {
       AssociatedBundleIdentifiers: [identifier],
@@ -178,6 +179,7 @@ const readBundlePath = (document: Uint8Array): Effect.Effect<string, AutostartEr
     if (Option.isNone(app)) {
       return yield* fail('missing bundle argument')
     }
+    // oxlint-disable-next-line rules/no-empty-object -- LaunchAgent plist comparison normalizes omitted EnvironmentVariables to an empty dictionary.
     const environment = agent.EnvironmentVariables ?? {}
     const xdg = Option.fromUndefinedOr(environment['XDG_CONFIG_HOME'])
     const expected = yield* agentFor(app.value, xdg)

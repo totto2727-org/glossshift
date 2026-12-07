@@ -19,6 +19,7 @@ NodeRuntime.runMain(
         yield* Stream.run(Stream.succeed(`gshift failed: ${message}\n`), stdio.stderr({ endOnDone: false }))
       }),
     ),
+    // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
     Effect.provide(NodeServices.layer),
   ),
   { disableErrorReporting: true },

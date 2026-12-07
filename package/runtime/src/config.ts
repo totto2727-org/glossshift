@@ -132,6 +132,7 @@ const readConfigFile = (
     if (Option.isSome(environment.explicit) && !exists) {
       return yield* Effect.fail(invalidConfig())
     }
+    // oxlint-disable-next-line rules/no-empty-object -- Missing optional config file defaults to an empty config object.
     return exists ? yield* fs.readFileString(configured.value).pipe(Effect.flatMap(decodeConfig)) : {}
   })
 

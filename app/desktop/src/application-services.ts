@@ -25,4 +25,5 @@ export const loadApplicationServices = Effect.gen(function* () {
     ),
   )
   return { configuration, translation }
+  // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
 }).pipe(Effect.provide(layer))

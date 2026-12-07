@@ -17,6 +17,7 @@ const verifyInstance = ([cwd, value]: Readonly<[string, string]>): Effect.Effect
     const provider = ConfigProvider.fromEnvRecord({ STANDALONE_VALUE: value })
     const stdio = NshStdio.unavailable([value])
     const platform = layer({ configProvider: provider, cwd, stdio })
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     const result = yield* observation.pipe(Effect.provide(platform))
     const [argument] = result.args
     if (
@@ -32,6 +33,7 @@ const verifyInstance = ([cwd, value]: Readonly<[string, string]>): Effect.Effect
 const verifyInvalidCwd = (cwd: string): Effect.Effect<void> =>
   Effect.gen(function* () {
     const platform = layer({ cwd })
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     const provider = observation.pipe(Effect.provide(platform))
     const invalid = yield* Effect.exit(provider)
     if (!Exit.isFailure(invalid)) {
@@ -58,6 +60,7 @@ const verifyCustomStdio = Effect.gen(function* () {
       ),
   })
   const platform = layer({ cwd: '/custom', stdio: custom })
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   yield* outputStandalone.pipe(Effect.provide(platform))
   if (written.text !== 'standalone') {
     yield* Effect.die('Custom Stdio layer was not installed')

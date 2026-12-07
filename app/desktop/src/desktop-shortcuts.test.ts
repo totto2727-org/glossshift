@@ -104,6 +104,7 @@ const openShortcut =
   (boundary: ShortcutBoundary) =>
   (scope: Scope.Scope, source: string): Effect.Effect<Stream.Stream<NativeCommand>, Fault> =>
     connectDesktopShortcuts(configuration, Effect.succeed(source), boundary).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provideService(Scope.Scope, scope),
     )
 

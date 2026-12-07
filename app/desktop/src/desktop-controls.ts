@@ -65,6 +65,7 @@ export const createDesktopControls = (
   } satisfies Controls
   const install = Effect.acquireRelease(
     sync(() => {
+      // oxlint-disable-next-line rules/no-empty-object -- Unique object identity serves as an opaque tray ownership lease token.
       const lease = {}
       native.setTray({
         icon,

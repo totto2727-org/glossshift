@@ -95,7 +95,9 @@ test('closing an old desktop scope cannot remove a replacement tray', async () =
     Effect.gen(function* () {
       const previous = yield* Scope.make()
       const replacement = yield* Scope.make()
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       yield* desktop.install.pipe(Effect.provideService(Scope.Scope, previous))
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       yield* desktop.install.pipe(Effect.provideService(Scope.Scope, replacement))
       yield* Scope.close(previous, Exit.void)
       expect(testContext.events).toEqual(['tray:install', 'tray:install'])

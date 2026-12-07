@@ -25,5 +25,6 @@ export const make = (directory: string): Layer.Layer<Path.Path> =>
         resolve,
         toFileUrl: (path) => posix.toFileUrl(resolve(path)),
       })
+      // oxlint-disable-next-line rules/no-effect-provide -- This composition root provides runtime service layers at the application boundary.
     }).pipe(Effect.provide(Path.layer)),
   )

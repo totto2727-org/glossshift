@@ -121,10 +121,12 @@ const verifyStdout = (first: string, second: string): FixtureStep =>
     const batch = runBatch({ color: 'never', files: [first, second], language: 'ja', output: 'stdout' }, engine, () =>
       Effect.die('plain output must not highlight'),
     )
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     yield* batch.pipe(Effect.provide(captured))
     equal(output.text, firstTranslated + secondTranslated)
   })
 
+// oxlint-disable-next-line rules/no-empty-object -- Stdio.layerTest requires an options object literal.
 const ignoredOutput = Stdio.layerTest({})
 
 const verifyBatch = (file: File): FixtureStep =>
@@ -136,12 +138,14 @@ const verifyBatch = (file: File): FixtureStep =>
     yield* fs.writeFileString(second, '# SECOND\n')
     yield* verifyStdout(first, second)
     const batch = runBatch(options([first, second]), engine, Effect.succeed)
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     yield* batch.pipe(Effect.provide(ignoredOutput))
     equal(yield* readSource(file('first.ja.md')), firstTranslated)
     equal(yield* readSource(file('second.ja.mbt.md')), secondTranslated)
   })
 
 const failingBatch = (file: string, force = false): FixtureStep => {
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   const batch = runBatch(options([file], force), failing, Effect.succeed).pipe(Effect.provide(ignoredOutput))
   return rejects(batch, /synthetic inference failure/u)
 }

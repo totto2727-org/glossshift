@@ -1,8 +1,8 @@
 import { NodeServices } from '@effect/platform-node'
+import { describe, expect, test } from '@effect/vitest'
 import { Predicate, Array, Effect, FileSystem, MutableRef, Option, Path, Result, Sink, Stdio, Stream } from 'effect'
 import type { Layer } from 'effect'
 import { ChildProcessSpawner } from 'effect/process'
-import { describe, expect, test } from 'vite-plus/test'
 
 import { runCli, runProgram } from './program.ts'
 import { boundedTranslation, colorEnabled, highlightMarkdown, runBatch } from './translate-batch.ts'
@@ -41,10 +41,15 @@ const withCliFixture =
   <A, E, R>(program: Effect.Effect<A, E, R>) =>
     program.pipe(
       Effect.scoped,
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(layer),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(NodeServices.layer),
+      // oxlint-disable-next-line rules/no-effect-provide, rules/no-empty-object -- FileSystem.makeNoop requires an overrides object literal.
       Effect.provideService(FileSystem.FileSystem, FileSystem.makeNoop({})),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(Path.layer),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, withoutProcesses),
     )
 
@@ -60,6 +65,7 @@ const readFixture = (
   bytes: Uint8Array,
 ): Effect.Effect<string, Effect.Error<ReturnType<typeof readSource>>> => {
   const fs = FileSystem.makeNoop({ readFile: () => Effect.succeed(bytes) })
+  // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
   return readSource(file).pipe(Effect.provideService(FileSystem.FileSystem, fs))
 }
 
@@ -76,7 +82,12 @@ const missingFs = FileSystem.makeNoop({
 const preflight = (
   options: BatchOptions,
 ): Effect.Effect<Effect.Success<ReturnType<typeof prepareBatch>>, Effect.Error<ReturnType<typeof prepareBatch>>> =>
-  prepareBatch(options).pipe(Effect.provideService(FileSystem.FileSystem, missingFs), Effect.provide(Path.layer))
+  prepareBatch(options).pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides a stub FileSystem for missing-file scenarios.
+    Effect.provideService(FileSystem.FileSystem, missingFs),
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides Path.layer for batch preparation tests.
+    Effect.provide(Path.layer),
+  )
 
 const sourceBytes = new TextEncoder().encode('source')
 
@@ -213,8 +224,11 @@ describe('plain stdout', () => {
       runBatch({ color: 'never', files: ['first.md', 'second.md'], language: 'ja', output: 'stdout' }, engine, () =>
         Effect.die('plain stdout must not invoke a highlighter'),
       ).pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
         Effect.provideService(FileSystem.FileSystem, fs),
+        // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
         Effect.provide(Path.layer),
+        // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
         Effect.provide(capture.layer),
       ),
     )
@@ -246,8 +260,11 @@ describe('colored stdout', () => {
       recordHighlight,
     )
     const program = batch.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provideService(FileSystem.FileSystem, fs),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(Path.layer),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(capture.layer),
     )
     await runTestEffect(program)
@@ -264,10 +281,14 @@ describe('initialization and output safety', () => {
       return { settings: { model: 'synthetic', sourceLanguage: 'auto' }, stream: () => Stream.empty }
     })
     const options = files(['guide.md', 'guide.fr.md'], 'fr', true)
+    // oxlint-disable-next-line rules/no-empty-object -- Stdio.layerTest requires an options object literal.
     const stdio = Stdio.layerTest({})
     const batch = runBatch(options, initialize, Effect.succeed).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provideService(FileSystem.FileSystem, missingFs),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(Path.layer),
+      // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
       Effect.provide(stdio),
     )
     const result = await runTestEffect(Effect.result(batch))
@@ -276,6 +297,7 @@ describe('initialization and output safety', () => {
   })
 
   test('native Node filesystem preserves force, hardlink, symlink, raw file, and ordered stdout behavior', async () => {
+    // oxlint-disable-next-line rules/no-effect-provide -- The test harness provides scoped test layers and service stubs.
     const check = verifyCliFiles.pipe(Effect.provide(NodeServices.layer))
     await expect(runTestEffect(check)).resolves.toBeUndefined()
   })
