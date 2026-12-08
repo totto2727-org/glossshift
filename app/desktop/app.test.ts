@@ -1,10 +1,20 @@
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
 import './src/domain.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
 import './src/controller.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
 import './src/ui.test'
-import './src/nativeAdapter.test'
-import './src/nativeSession.test'
-import './src/desktopControls.test'
-import './src/desktopShortcuts.test'
-import './src/desktopWindow.test'
-import './src/selectionClient.test'
-import './src/translationClient.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/native-adapter.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/native-session.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/desktop-controls.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/desktop-shortcuts.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/desktop-window.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/selection-client.test'
+// oxlint-disable-next-line import/no-unassigned-import -- These NSH suites register tests when the host imports this entry.
+import './src/translation-client.test'
