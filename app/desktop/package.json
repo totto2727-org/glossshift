@@ -1,0 +1,21 @@
+{
+  "name": "@glossshift/desktop",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#desktop/platform.ts": "./runtime/platform.ts",
+    "#desktop/tray-icon.svg": "./packaging/tray-icon.svg"
+  },
+  "scripts": {
+    "typecheck": "nsh check ."
+  },
+  "dependencies": {
+    "@glossshift/nsh-platform": "workspace:*",
+    "@glossshift/runtime": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "plist": "catalog:"
+  }
+}
