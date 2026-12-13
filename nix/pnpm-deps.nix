@@ -22,5 +22,5 @@ fetchPnpmDeps {
   };
   inherit pnpm;
   fetcherVersion = 4;
-  hash = "sha256-k5kJgx1hInziovbHdqqdIwtulS0T//WZPTPZCoJLCIE=";
+  hash = "sha256-0ByBfh1eTrYdM/n2ZJNGdjLddVUIdtQnKrGDrjj3QZ8=";
 }
