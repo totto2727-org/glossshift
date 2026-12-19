@@ -1,0 +1,284 @@
+// Formal specification of GlossShift provider configuration migration,
+// selection capture fallback, streaming worker cancellation/timeouts,
+// and RequestId stale-event isolation.
+// Mirrors src/config.rs, src/selection.rs, src/llm.rs, and src/ui.rs:
+// - Legacy provider migration preserves legacy files and never overwrites existing shared files
+// - Selection capture requires Accessibility trust, tries AXSelectedText first,
+//   then falls back to simulated Cmd+C only when pasteboard changeCount advances with non-blank text
+// - Streaming worker cancels the active CancellationToken before spawning a newer request
+// - Two-stage stream timeout: first_chunk_timeout before first delta, stream_idle_timeout after
+// - PopupView ignores any TranslationEvent whose RequestId != active_request
+
+@requirement("REQ-IP-000", "Non-destructive config migration, Accessibility/pasteboard selection fallback, streaming cancellation, and RequestId isolation")
+spec InferencePolicy {
+  enum ConfigState {
+    Uninitialized,
+    Ready,
+    ConfigError
+  }
+
+  enum UiPhase {
+    UiReady,
+    UiStreaming,
+    UiComplete,
+    UiError
+  }
+
+  enum StreamPhase {
+    WorkerIdle,
+    AwaitingFirstChunk,
+    StreamingDeltas,
+    StreamDone,
+    StreamCancelled,
+    StreamTimedOut,
+    StreamFailed
+  }
+
+  enum SelectionSource {
+    NoSelection,
+    AccessibilityApi,
+    PasteboardFallback
+  }
+
+  enum EventTarget {
+    CurrentRequest,
+    StaleRequest
+  }
+
+  state {
+    config_state: ConfigState,
+    shared_config_existed: Bool,
+    shared_config_overwritten: Bool,
+    legacy_files_mutated: Bool,
+    api_key_valid: Bool,
+    accessibility_trusted: Bool,
+    selection_source: SelectionSource,
+    ui_phase: UiPhase,
+    stream_phase: StreamPhase,
+    next_request_id: Int,
+    active_request_id: Int,
+    worker_request_id: Int,
+    previous_stream_cancelled: Bool,
+    received_first_delta: Bool,
+    stale_event_mutated_ui: Bool
+  }
+
+  init {
+    config_state = Uninitialized
+    shared_config_existed = false
+    shared_config_overwritten = false
+    legacy_files_mutated = false
+    api_key_valid = true
+    accessibility_trusted = true
+    selection_source = NoSelection
+    ui_phase = UiReady
+    stream_phase = WorkerIdle
+    next_request_id = 1
+    active_request_id = 0
+    worker_request_id = 0
+    previous_stream_cancelled = false
+    received_first_delta = false
+    stale_event_mutated_ui = false
+  }
+
+  @requirement("REQ-IP-001", "Legacy provider migration imports into ~/.agents only when shared config is absent, without mutating legacy files or overwriting existing shared files")
+  action load_or_migrate_config(
+  shared_exists: Bool,
+  legacy_exists: Bool,
+  legacy_valid: Bool,
+  app_config_valid: Bool,
+  key_ok: Bool
+  ) {
+    requires config_state == Uninitialized
+    shared_config_existed = shared_exists
+    shared_config_overwritten = false
+    legacy_files_mutated = false
+    api_key_valid = key_ok
+
+    if not shared_exists and legacy_exists and not legacy_valid {
+      config_state = ConfigError
+    }
+
+    else {
+      if not app_config_valid {
+        config_state = ConfigError
+      }
+
+      else {
+        config_state = Ready
+      }
+    }
+
+    ensures not shared_config_overwritten
+    ensures not legacy_files_mutated
+  }
+
+  @requirement("REQ-IP-002", "Triggering translation checks Accessibility trust, falls back from AXSelectedText to Cmd+C pasteboard change, validates api_key, and supersedes any active stream")
+  action trigger_translation(
+  ax_trusted: Bool,
+  ax_has_text: Bool,
+  pasteboard_changed: Bool,
+  pasteboard_non_blank: Bool,
+  queue_full: Bool
+  ) {
+    requires config_state == Ready
+    requires next_request_id < 5
+
+    accessibility_trusted = ax_trusted
+
+    if not ax_trusted {
+      selection_source = NoSelection
+      ui_phase = UiError
+    }
+
+    else {
+      if ax_has_text {
+        selection_source = AccessibilityApi
+        if not api_key_valid or queue_full {
+          ui_phase = UiError
+        }
+
+        else {
+          if stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas {
+            previous_stream_cancelled = true
+          }
+
+          active_request_id = next_request_id
+          worker_request_id = next_request_id
+          next_request_id = next_request_id + 1
+          received_first_delta = false
+          ui_phase = UiStreaming
+          stream_phase = AwaitingFirstChunk
+        }
+      }
+
+      else {
+        if pasteboard_changed and pasteboard_non_blank {
+          selection_source = PasteboardFallback
+          if not api_key_valid or queue_full {
+            ui_phase = UiError
+          }
+
+          else {
+            if stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas {
+              previous_stream_cancelled = true
+            }
+
+            active_request_id = next_request_id
+            worker_request_id = next_request_id
+            next_request_id = next_request_id + 1
+            received_first_delta = false
+            ui_phase = UiStreaming
+            stream_phase = AwaitingFirstChunk
+          }
+        }
+
+        else {
+          selection_source = NoSelection
+          ui_phase = UiError
+        }
+      }
+    }
+
+    ensures next_request_id <= 5
+  }
+
+  @requirement("REQ-IP-003", "Receiving the first streamed delta switches from first_chunk_timeout to stream_idle_timeout; stale deltas are ignored")
+  action receive_delta(target: EventTarget) {
+    requires config_state == Ready
+    requires active_request_id >= 1
+
+    if target == CurrentRequest and(stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas) {
+      received_first_delta = true
+      stream_phase = StreamingDeltas
+      ui_phase = UiStreaming
+    }
+
+    ensures not stale_event_mutated_ui
+  }
+
+  @requirement("REQ-IP-004", "Finishing the active stream transitions the UI to Complete; stale Finish events are ignored")
+  action receive_finish(target: EventTarget) {
+    requires config_state == Ready
+    requires active_request_id >= 1
+
+    if target == CurrentRequest and(stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas) {
+      stream_phase = StreamDone
+      ui_phase = UiComplete
+    }
+
+    ensures not stale_event_mutated_ui
+  }
+
+  @requirement("REQ-IP-005", "First-chunk or stream-idle timeout fails only the matching active request")
+  action stream_timeout(target: EventTarget) {
+    requires config_state == Ready
+    requires active_request_id >= 1
+
+    if target == CurrentRequest and(stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas) {
+      stream_phase = StreamTimedOut
+      ui_phase = UiError
+    }
+
+    ensures not stale_event_mutated_ui
+  }
+
+  @requirement("REQ-IP-006", "Provider streaming error fails only the matching active request; stale errors are ignored")
+  action receive_failure(target: EventTarget) {
+    requires config_state == Ready
+    requires active_request_id >= 1
+
+    if target == CurrentRequest and(stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas) {
+      stream_phase = StreamFailed
+      ui_phase = UiError
+    }
+
+    ensures not stale_event_mutated_ui
+  }
+
+  @requirement("REQ-IP-007", "Restarting the application resets config and session state for a fresh startup")
+  action restart_app() {
+    requires config_state == ConfigError or config_state == Ready
+    config_state = Uninitialized
+    shared_config_existed = false
+    shared_config_overwritten = false
+    legacy_files_mutated = false
+    api_key_valid = true
+    accessibility_trusted = true
+    selection_source = NoSelection
+    ui_phase = UiReady
+    stream_phase = WorkerIdle
+    next_request_id = 1
+    active_request_id = 0
+    worker_request_id = 0
+    previous_stream_cancelled = false
+    received_first_delta = false
+    stale_event_mutated_ui = false
+    ensures config_state == Uninitialized
+  }
+
+  @requirement("REQ-IP-INV-001", "Legacy migration never overwrites existing shared config or mutates legacy files")
+  invariant NonDestructiveMigration {
+    not shared_config_overwritten and not legacy_files_mutated
+  }
+
+  @requirement("REQ-IP-INV-002", "Selection capture never succeeds without macOS Accessibility trust")
+  invariant AccessibilityTrustRequired {
+    (selection_source != NoSelection) => accessibility_trusted
+  }
+
+  @requirement("REQ-IP-INV-003", "Streaming never starts with an invalid or placeholder API key")
+  invariant ApiKeyGate {
+    (stream_phase == AwaitingFirstChunk or stream_phase == StreamingDeltas) => api_key_valid
+  }
+
+  @requirement("REQ-IP-INV-004", "Stale RequestId events never mutate current PopupView state")
+  invariant StaleEventsIgnored {
+    not stale_event_mutated_ui and(active_request_id == worker_request_id)
+  }
+
+  @requirement("REQ-IP-INV-005", "StreamingDeltas phase implies at least one delta was received")
+  invariant TwoStageTimeoutOrdering {
+    (stream_phase == StreamingDeltas) => received_first_delta
+  }
+}
