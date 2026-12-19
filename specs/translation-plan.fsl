@@ -1,0 +1,330 @@
+// Formal specification of the native Effect 4 CLI (`gshift`) translation planning,
+// preflight safety, and output styling contract.
+// Mirrors app/cli/src/program.ts, app/cli/src/commands/translate.ts,
+// app/cli/src/translation-plan.ts, app/cli/src/translation-files.ts, and
+// app/cli/src/translate-batch.ts:
+// - No arguments, --help, or --version exit 0 without loading config or starting inference
+// - --tui is rejected with exit 1 without starting an interactive host or loading config
+// - Language normalization, Markdown extension checks, collision/duplicate detection,
+//   and unforced existing output checks fail preflight before loading local.json or a model
+// - Forced symlink replacement unlinks the symlink itself without modifying its target
+// - File outputs and redirected --color auto/never stdout never emit ANSI escapes
+// - Unfinished translations are never published as completed files
+
+@requirement("REQ-TP-000", "Native Effect 4 CLI argument dispatch, preflight safety, and output styling contract")
+spec TranslationPlan {
+  enum InvocationKind {
+    HelpOrVersion,
+    RejectedTui,
+    Translate
+  }
+
+  enum OutputMode {
+    SiblingFiles,
+    Stdout
+  }
+
+  enum ColorChoice {
+    Auto,
+    Always,
+    Never
+  }
+
+  enum PathCheck {
+    PathsClean,
+    NonMarkdownInput,
+    InputOutputCollision,
+    DuplicateOutput
+  }
+
+  enum TargetState {
+    Missing,
+    RegularFile,
+    Symlink
+  }
+
+  enum Phase {
+    Idle,
+    PreflightPassed,
+    Translating,
+    Completed,
+    Failed
+  }
+
+  enum BatchSize {
+    SingleFile,
+    TwoFiles
+  }
+
+  enum WriteStyle {
+    NoWrite,
+    PlainFile,
+    PlainStreamedStdout,
+    AnsiBufferedStdout
+  }
+
+  state {
+    phase: Phase,
+    invocation: InvocationKind,
+    output_mode: OutputMode,
+    force: Bool,
+    color_choice: ColorChoice,
+    stdout_is_terminal: Bool,
+    lang_valid: Bool,
+    path_validation: PathCheck,
+    target_state: TargetState,
+    config_loaded: Bool,
+    model_ready: Bool,
+    batch_size: Int,
+    translated_count: Int,
+    ansi_written_to_file: Bool,
+    ansi_written_to_stdout: Bool,
+    symlink_target_modified: Bool,
+    symlink_unlinked_before_write: Bool,
+    partial_file_published: Bool,
+    last_write_style: WriteStyle,
+    exit_code: Int
+  }
+
+  init {
+    phase = Idle
+    invocation = Translate
+    output_mode = SiblingFiles
+    force = false
+    color_choice = Auto
+    stdout_is_terminal = false
+    lang_valid = false
+    path_validation = PathsClean
+    target_state = Missing
+    config_loaded = false
+    model_ready = false
+    batch_size = 1
+    translated_count = 0
+    ansi_written_to_file = false
+    ansi_written_to_stdout = false
+    symlink_target_modified = false
+    symlink_unlinked_before_write = false
+    partial_file_published = false
+    last_write_style = NoWrite
+    exit_code = 0
+  }
+
+  @requirement("REQ-TP-001", "No arguments, --help, or --version succeed immediately without loading config or a model")
+  action invoke_help_or_version() {
+    requires phase == Idle
+    invocation = HelpOrVersion
+    config_loaded = false
+    model_ready = false
+    phase = Completed
+    translated_count = 0
+    batch_size = 0
+    exit_code = 0
+    ensures not config_loaded
+    ensures not model_ready
+    ensures exit_code == 0
+  }
+
+  @requirement("REQ-TP-002", "--tui is rejected with exit status 1 without loading config or starting an interactive host")
+  action invoke_rejected_tui() {
+    requires phase == Idle
+    invocation = RejectedTui
+    config_loaded = false
+    model_ready = false
+    phase = Failed
+    exit_code = 1
+    ensures not config_loaded
+    ensures not model_ready
+    ensures exit_code == 1
+  }
+
+  @requirement("REQ-TP-003", "Preflight validates CLI flag conflicts, language code, Markdown paths, collisions, and overwrite permission before loading local.json or a model")
+  action preflight(
+  mode: OutputMode,
+  use_force: Bool,
+  color: ColorChoice,
+  is_tty: Bool,
+  valid_lang: Bool,
+  path_check: PathCheck,
+  existing_target: TargetState,
+  size: BatchSize
+  ) {
+    requires phase == Idle
+    invocation = Translate
+    output_mode = mode
+    force = use_force
+    color_choice = color
+    stdout_is_terminal = is_tty
+    lang_valid = valid_lang
+    path_validation = path_check
+    target_state = existing_target
+    config_loaded = false
+    model_ready = false
+    if size == SingleFile {
+      batch_size = 1
+    }
+
+    else {
+      batch_size = 2
+    }
+
+    translated_count = 0
+    ansi_written_to_file = false
+    ansi_written_to_stdout = false
+    symlink_target_modified = false
+    symlink_unlinked_before_write = false
+    partial_file_published = false
+    last_write_style = NoWrite
+
+    if (mode == Stdout and use_force) or(mode == SiblingFiles and color != Auto) {
+      phase = Failed
+      exit_code = 1
+    }
+
+    else {
+      if not valid_lang {
+        phase = Failed
+        exit_code = 1
+      }
+
+      else {
+        if mode == SiblingFiles and(
+        path_check != PathsClean or
+        (existing_target == Symlink and not use_force) or
+        (existing_target == RegularFile and not use_force)
+        ) {
+          phase = Failed
+          exit_code = 1
+        }
+
+        else {
+          phase = PreflightPassed
+          exit_code = 0
+        }
+      }
+    }
+
+    ensures not config_loaded
+    ensures phase == PreflightPassed or phase == Failed
+  }
+
+  @requirement("REQ-TP-004", "Local translation config and model readiness run only after preflight passes")
+  action load_config_and_model(config_ok: Bool, model_ok: Bool) {
+    requires phase == PreflightPassed
+    config_loaded = true
+    if config_ok and model_ok {
+      model_ready = true
+      phase = Translating
+      exit_code = 0
+    }
+
+    else {
+      model_ready = false
+      phase = Failed
+      exit_code = 1
+    }
+
+    ensures config_loaded == true
+  }
+
+  @requirement("REQ-TP-005", "Each input translates sequentially in order and writes according to file/stdout, symlink unlink, and ColorChoice rules")
+  action translate_next_file() {
+    requires phase == Translating
+    requires translated_count < batch_size
+
+    if output_mode == SiblingFiles {
+      if target_state == Symlink {
+        symlink_unlinked_before_write = true
+      }
+
+      last_write_style = PlainFile
+      ansi_written_to_file = false
+    }
+
+    else {
+      if color_choice == Always or(color_choice == Auto and stdout_is_terminal) {
+        last_write_style = AnsiBufferedStdout
+        ansi_written_to_stdout = true
+      }
+
+      else {
+        last_write_style = PlainStreamedStdout
+      }
+    }
+
+    translated_count = translated_count + 1
+    if translated_count + 1 == batch_size {
+      phase = Completed
+      exit_code = 0
+    }
+
+    ensures translated_count <= batch_size
+    ensures not partial_file_published
+  }
+
+  @requirement("REQ-TP-006", "A read, inference, truncation, or write error aborts with exit status 1 without publishing an unfinished file")
+  action fail_translation() {
+    requires phase == Translating
+    phase = Failed
+    exit_code = 1
+    ensures phase == Failed
+    ensures exit_code == 1
+    ensures not partial_file_published
+  }
+
+  @requirement("REQ-TP-007", "Reset CLI session for a new invocation")
+  action reset() {
+    requires phase == Completed or phase == Failed
+    phase = Idle
+    invocation = Translate
+    config_loaded = false
+    model_ready = false
+    translated_count = 0
+    ansi_written_to_file = false
+    ansi_written_to_stdout = false
+    symlink_target_modified = false
+    symlink_unlinked_before_write = false
+    partial_file_published = false
+    last_write_style = NoWrite
+    exit_code = 0
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-TP-INV-001", "File outputs never contain ANSI escape sequences")
+  invariant NoAnsiInFiles {
+    not ansi_written_to_file
+  }
+
+  @requirement("REQ-TP-INV-002", "Redirected stdout in Auto or Never color mode never emits ANSI escape sequences")
+  invariant PlainRedirectedStdout {
+    (output_mode == Stdout and not stdout_is_terminal and(color_choice == Auto or color_choice == Never)) =>(
+    not ansi_written_to_stdout
+    )
+  }
+
+  @requirement("REQ-TP-INV-003", "Symlink targets are never modified and forced symlink replacement unlinks the link before writing")
+  invariant SymlinkSafety {
+    not symlink_target_modified and(
+    (output_mode == SiblingFiles and target_state == Symlink and translated_count > 0) =>(
+    force and symlink_unlinked_before_write
+    )
+    )
+  }
+
+  @requirement("REQ-TP-INV-004", "Invalid invocations, collisions, or unforced overwrites never load config or start translation")
+  invariant PreflightBlocksConfigLoad {
+    (phase == Translating or(phase == Completed and invocation == Translate)) =>(
+    lang_valid and config_loaded and model_ready and(
+    output_mode == Stdout or(
+    path_validation == PathsClean and(target_state == Missing or force)
+    )
+    )
+    )
+  }
+
+  @requirement("REQ-TP-INV-005", "Unfinished translations are never published as completed files and completed batches finish every input with exit code 0")
+  invariant CompletedBatchConsistency {
+    not partial_file_published and(
+    (phase == Completed) =>(translated_count == batch_size and exit_code == 0)
+    )
+  }
+}

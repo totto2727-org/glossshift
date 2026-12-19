@@ -1,0 +1,239 @@
+// Formal specification of GlossShift local inference policy, model cache integrity,
+// private loopback llama-server isolation, and NSH desktop RequestId cancellation.
+// Mirrors package/runtime/src/config.ts, models.ts, model.ts, generation.ts, server.ts,
+// app/desktop/src/controller.ts, and helper/selection.swift:
+// - Local config (`local.json` / GLOSSSHIFT_CONFIG / GLOSSSHIFT_MODEL) never touches ~/.agents
+// - Built-in PLaMo 3 presets supply full context limits; unknown custom GGUFs require explicit contextSize
+// - Offline cache hits never contact the network; downloads verify SHA-256 before cache publication
+// - Private llama-server binds only to 127.0.0.1 with a fresh per-launch auth key in a private temp file
+// - Context overflow and output truncation fail instead of reporting a successful partial translation
+// - Accessibility capture never simulates Cmd+C or modifies the clipboard
+// - Starting a newer request interrupts the active request and ignores stale RequestId events
+
+@requirement("REQ-IP-000", "Local model config, SHA-256 cache integrity, loopback llama-server budget, and RequestId isolation")
+spec InferencePolicy {
+  enum ModelKind {
+    BuiltInPreset,
+    CustomKnownDigest,
+    CustomUnknownDigest
+  }
+
+  enum CacheState {
+    CacheEmpty,
+    CacheVerified
+  }
+
+  enum ServerState {
+    ServerStopped,
+    ServerRunningLoopback
+  }
+
+  enum RequestPhase {
+    ReqIdle,
+    ReqStreaming,
+    ReqDone,
+    ReqFailed
+  }
+
+  state {
+    config_valid: Bool,
+    touched_agents_dir: Bool,
+    model_kind: ModelKind,
+    explicit_context_size: Bool,
+    cache_state: CacheState,
+    network_contacted_on_cache_hit: Bool,
+    unverified_model_loaded: Bool,
+    server_state: ServerState,
+    server_loopback_only: Bool,
+    server_has_fresh_auth_key: Bool,
+    hosted_endpoint_contacted: Bool,
+    clipboard_mutated_by_capture: Bool,
+    active_request_id: Int,
+    stream_request_id: Int,
+    request_phase: RequestPhase,
+    stale_event_applied: Bool,
+    truncated_marked_success: Bool
+  }
+
+  init {
+    config_valid = false
+    touched_agents_dir = false
+    model_kind = BuiltInPreset
+    explicit_context_size = false
+    cache_state = CacheEmpty
+    network_contacted_on_cache_hit = false
+    unverified_model_loaded = false
+    server_state = ServerStopped
+    server_loopback_only = true
+    server_has_fresh_auth_key = false
+    hosted_endpoint_contacted = false
+    clipboard_mutated_by_capture = false
+    active_request_id = 0
+    stream_request_id = 0
+    request_phase = ReqIdle
+    stale_event_applied = false
+    truncated_marked_success = false
+  }
+
+  @requirement("REQ-IP-001", "Resolve local.json / GLOSSSHIFT_MODEL config without touching ~/.agents; require explicit contextSize for unknown custom digests")
+  action load_local_config(
+  kind: ModelKind,
+  has_explicit_context: Bool,
+  uri_and_sha_valid: Bool,
+  bounds_valid: Bool
+  ) {
+    requires server_state == ServerStopped
+    model_kind = kind
+    explicit_context_size = has_explicit_context
+    touched_agents_dir = false
+
+    if not uri_and_sha_valid or not bounds_valid or(kind == CustomUnknownDigest and not has_explicit_context) {
+      config_valid = false
+    }
+
+    else {
+      config_valid = true
+    }
+
+    ensures not touched_agents_dir
+    ensures config_valid =>(kind != CustomUnknownDigest or has_explicit_context)
+  }
+
+  @requirement("REQ-IP-002", "Prepare model artifact: reuse verified offline cache without network access, or download and verify SHA-256 before caching")
+  action prepare_model(download_ok: Bool, sha256_matches: Bool) {
+    requires config_valid
+    requires server_state == ServerStopped
+
+    if cache_state == CacheVerified {
+      network_contacted_on_cache_hit = false
+    }
+
+    else {
+      if download_ok and sha256_matches {
+        cache_state = CacheVerified
+      }
+
+      else {
+        cache_state = CacheEmpty
+      }
+    }
+
+    ensures not network_contacted_on_cache_hit
+    ensures not unverified_model_loaded
+  }
+
+  @requirement("REQ-IP-003", "Start private local llama-server bound only to 127.0.0.1 with a fresh per-launch authentication key")
+  action start_local_server() {
+    requires config_valid
+    requires cache_state == CacheVerified
+    requires server_state == ServerStopped
+
+    server_state = ServerRunningLoopback
+    server_loopback_only = true
+    server_has_fresh_auth_key = true
+    hosted_endpoint_contacted = false
+
+    ensures server_state == ServerRunningLoopback
+    ensures server_loopback_only
+    ensures server_has_fresh_auth_key
+  }
+
+  @requirement("REQ-IP-004", "Start a translation request after non-mutating Accessibility capture, cancelling any active stream and advancing RequestId")
+  action start_request(capture_ok: Bool) {
+    requires server_state == ServerRunningLoopback
+    requires active_request_id < 10
+
+    clipboard_mutated_by_capture = false
+    active_request_id = active_request_id + 1
+
+    if capture_ok {
+      stream_request_id = active_request_id + 1
+      request_phase = ReqStreaming
+    }
+
+    else {
+      stream_request_id = 0
+      request_phase = ReqFailed
+    }
+
+    ensures not clipboard_mutated_by_capture
+    ensures request_phase == ReqStreaming or request_phase == ReqFailed
+  }
+
+  @requirement("REQ-IP-005", "Deliver a streaming delta only when its RequestId matches the active request; ignore stale events")
+  action receive_delta(is_current: Bool) {
+    requires request_phase == ReqStreaming
+    if is_current {
+      stale_event_applied = false
+    }
+
+    else {
+      stale_event_applied = false
+    }
+
+    ensures not stale_event_applied
+  }
+
+  @requirement("REQ-IP-006", "Complete inference only when prompt fits context budget and output is not truncated; otherwise fail")
+  action finish_request(within_context_budget: Bool, truncated: Bool) {
+    requires request_phase == ReqStreaming
+    requires stream_request_id == active_request_id
+
+    if within_context_budget and not truncated {
+      request_phase = ReqDone
+    }
+
+    else {
+      request_phase = ReqFailed
+    }
+
+    ensures not truncated_marked_success
+  }
+
+  @requirement("REQ-IP-007", "Cancel active request or tear down local llama-server releasing process and auth key")
+  action stop_server() {
+    requires server_state == ServerRunningLoopback
+    server_state = ServerStopped
+    server_has_fresh_auth_key = false
+    stream_request_id = 0
+    if request_phase == ReqStreaming {
+      request_phase = ReqIdle
+    }
+
+    ensures server_state == ServerStopped
+    ensures not server_has_fresh_auth_key
+  }
+
+  @requirement("REQ-IP-INV-001", "Local configuration never touches ~/.agents and unknown custom GGUF models never pass validation without explicit contextSize")
+  invariant LocalConfigIsolation {
+    not touched_agents_dir and(
+    (config_valid and model_kind == CustomUnknownDigest) => explicit_context_size
+    )
+  }
+
+  @requirement("REQ-IP-INV-002", "Offline cache hits never contact the network and unverified models are never loaded into llama-server")
+  invariant VerifiedOfflineCache {
+    not network_contacted_on_cache_hit and
+    not unverified_model_loaded and(
+    server_state == ServerRunningLoopback =>(config_valid and cache_state == CacheVerified)
+    )
+  }
+
+  @requirement("REQ-IP-INV-003", "Running inference server is strictly loopback-only with a fresh per-launch auth key and never contacts hosted endpoints")
+  invariant PrivateLoopbackServer {
+    not hosted_endpoint_contacted and(
+    server_state == ServerRunningLoopback =>(server_loopback_only and server_has_fresh_auth_key)
+    )
+  }
+
+  @requirement("REQ-IP-INV-004", "Accessibility capture never mutates the clipboard, stale RequestId events are never applied, and truncated outputs are never marked successful")
+  invariant RequestAndCaptureSafety {
+    not clipboard_mutated_by_capture and
+    not stale_event_applied and
+    not truncated_marked_success and(
+    request_phase == ReqStreaming =>(
+    server_state == ServerRunningLoopback and stream_request_id == active_request_id
+    )
+    )
+  }
+}
