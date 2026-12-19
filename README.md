@@ -60,12 +60,12 @@ nix profile add 'github:totto2727-org/glossshift#gshift'
 
 No configuration is needed for the default 0.8B model. Built-in presets (all 262,144-token context limit, pinned in `package/runtime/src/models.ts`):
 
-| Model selector | Quantization | Download size |
-| --- | --- | --- |
-| `plamo-3-translate-0.8b` (default) | Q4_K_M | ~573 MB |
-| `plamo-3-translate-2b` | Q4_K_M | ~1.81 GB |
-| `plamo-3-translate-8b` | Q4_K_M | ~5.28 GB |
-| `plamo-3-translate-31b` | Q4_K_M | ~19.53 GB |
+| Model selector                     | Quantization | Download size |
+| ---------------------------------- | ------------ | ------------- |
+| `plamo-3-translate-0.8b` (default) | Q4_K_M       | ~573 MB       |
+| `plamo-3-translate-2b`             | Q4_K_M       | ~1.81 GB      |
+| `plamo-3-translate-8b`             | Q4_K_M       | ~5.28 GB      |
+| `plamo-3-translate-31b`            | Q4_K_M       | ~19.53 GB     |
 
 Override the model without editing a file via `GLOSSSHIFT_MODEL=plamo-3-translate-2b`, or select an alternate config path with absolute `GLOSSSHIFT_CONFIG`. Optional keys in `local.json`: `sourceLanguage` (default `"auto"`), `model` (preset ID or custom `{ uri, sha256, prompt }`), `cacheDirectory` (default `$XDG_CACHE_HOME/glossshift/models`), `contextSize` (required for unknown custom digests), and `maxTokens`. Oversized inputs or truncated outputs fail rather than writing partial results.
 
@@ -81,14 +81,14 @@ gshift --help
 gshift <FILES>... --lang <LANGUAGE> [--force | --stdout [--color <MODE>]]
 ```
 
-| Option | Behavior |
-| --- | --- |
-| `<FILES>...` | Process `.md` and `.mbt.md` inputs sequentially in order. |
-| `-l`, `--lang <LANGUAGE>` | Target language code (e.g. `ja`, `en`). |
-| `-f`, `--force` | Replace existing sibling outputs (unlinking symlinks without modifying their targets); never overwrites an input. Conflicts with `--stdout`. |
-| `--stdout` | Concatenate translations to stdout without inserted separators. |
-| `--color <auto\|always\|never>` | Whole-output ANSI styling for `--stdout` (requires `--stdout`; plain when redirected under `auto`). |
-| `-h`, `--help` / `-V`, `--version` | Show help or version without loading configuration or a model. |
+| Option                             | Behavior                                                                                                                                     |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<FILES>...`                       | Process `.md` and `.mbt.md` inputs sequentially in order.                                                                                    |
+| `-l`, `--lang <LANGUAGE>`          | Target language code (e.g. `ja`, `en`).                                                                                                      |
+| `-f`, `--force`                    | Replace existing sibling outputs (unlinking symlinks without modifying their targets); never overwrites an input. Conflicts with `--stdout`. |
+| `--stdout`                         | Concatenate translations to stdout without inserted separators.                                                                              |
+| `--color <auto\|always\|never>`    | Whole-output ANSI styling for `--stdout` (requires `--stdout`; plain when redirected under `auto`).                                          |
+| `-h`, `--help` / `-V`, `--version` | Show help or version without loading configuration or a model.                                                                               |
 
 `gshift` with no arguments prints help; `--tui` is rejected. Sibling paths insert `.<lang>` before `.md`/`.mbt.md` (replacing trailing `.ja`/`.en`), and all collisions or unforced existing outputs fail before loading configuration or a model.
 

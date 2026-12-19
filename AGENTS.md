@@ -11,14 +11,14 @@ GlossShift is an Apple Silicon macOS local translation suite organized as a PNPM
 
 Run from the repository root inside `nix develop` (provides Node.js 26, NSH 0.5.0, Swift helper, Metal-enabled `llama-server`, `curl`, `coreutils`, and `vp`):
 
-| Command | Purpose |
-| --- | --- |
-| `vp install --frozen-lockfile` | Install locked workspace dependencies via Vite+ |
-| `vp run check` / `vp run fix` | Check or auto-fix formatting and lint (`just ci` runs `vp install --frozen-lockfile && vp run ci`) |
-| `vp run typecheck` | Run each workspace package's host-specific TypeScript check (`nsh check .` or `tsc --project .`) |
-| `vp run dev` / `run` / `build` / `package` | Develop, run, bundle, or package `app/desktop` via NSH |
-| `vp run test` / `test-platform` / `test-inference` / `test-settings` | Run official NSH desktop, platform, inference, and settings test suites |
-| `vp run test-cli` / `vp run cli -- <ARGS>` | Run Vitest CLI contract tests or invoke `gshift` on Node.js 26 |
+| Command                                                              | Purpose                                                                                            |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `vp install --frozen-lockfile`                                       | Install locked workspace dependencies via Vite+                                                    |
+| `vp run check` / `vp run fix`                                        | Check or auto-fix formatting and lint (`just ci` runs `vp install --frozen-lockfile && vp run ci`) |
+| `vp run typecheck`                                                   | Run each workspace package's host-specific TypeScript check (`nsh check .` or `tsc --project .`)   |
+| `vp run dev` / `run` / `build` / `package`                           | Develop, run, bundle, or package `app/desktop` via NSH                                             |
+| `vp run test` / `test-platform` / `test-inference` / `test-settings` | Run official NSH desktop, platform, inference, and settings test suites                            |
+| `vp run test-cli` / `vp run cli -- <ARGS>`                           | Run Vitest CLI contract tests or invoke `gshift` on Node.js 26                                     |
 
 ## Constraints and boundaries
 
