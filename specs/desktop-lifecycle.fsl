@@ -1,0 +1,229 @@
+// Formal specification of GlossShift macOS LaunchAgent autostart safety and
+// NSH desktop popup/tray/connection-scope lifecycle.
+// Mirrors package/runtime/src/autostart.ts, app/cli/src/commands/autostart.ts,
+// app/desktop/src/desktop-controls.ts, desktop-window.ts, and desktop-runtime.ts:
+// - `autostart enable --app <path> | disable | status` manages ~/Library/LaunchAgents/com.totto2727.glossshift.plist
+//   without loading translation config, starting GUI, or touching a running app
+// - Autostart refuses unsafe/unowned directories, symlinks, or unrelated/modified plists without modifying them
+// - Autostart writes mode 0600 Aqua RunAtLoad plist carrying only optional absolute XDG_CONFIG_HOME (never credentials)
+// - `--background` starts NSH desktop hidden without briefly activating the popup window
+// - Closing the popup hides it while preserving tray, shortcuts, and state
+// - Connection-scoped cleanup prevents a delayed older scope from unregistering a newer scope's tray/shortcuts
+
+@requirement("REQ-DL-000", "macOS LaunchAgent autostart safety and NSH desktop connection-scoped lifecycle")
+spec DesktopLifecycle {
+  enum PlistState {
+    Absent,
+    ValidManaged,
+    UnsafeOrUnrelated
+  }
+
+  enum AppState {
+    Stopped,
+    RunningHidden,
+    RunningVisible
+  }
+
+  enum LastAutostartResult {
+    NoAutostartOp,
+    AutostartOk,
+    AutostartRejected
+  }
+
+  state {
+    plist_state: PlistState,
+    plist_mode_0600: Bool,
+    plist_has_credentials: Bool,
+    app_state: AppState,
+    active_scope_id: Int,
+    tray_owner_scope: Int,
+    hotkeys_owner_scope: Int,
+    background_activated_window: Bool,
+    autostart_loaded_translation_config: Bool,
+    autostart_touched_running_app: Bool,
+    unsafe_plist_modified: Bool,
+    stale_scope_removed_current_resources: Bool,
+    last_autostart_result: LastAutostartResult
+  }
+
+  init {
+    plist_state = Absent
+    plist_mode_0600 = false
+    plist_has_credentials = false
+    app_state = Stopped
+    active_scope_id = 0
+    tray_owner_scope = 0
+    hotkeys_owner_scope = 0
+    background_activated_window = false
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+    unsafe_plist_modified = false
+    stale_scope_removed_current_resources = false
+    last_autostart_result = NoAutostartOp
+  }
+
+  @requirement("REQ-DL-001", "Observe an external unsafe, symlinked, unowned, or unrelated file at the LaunchAgent path")
+  action observe_unsafe_plist() {
+    requires plist_state == Absent
+    plist_state = UnsafeOrUnrelated
+    ensures plist_state == UnsafeOrUnrelated
+  }
+
+  @requirement("REQ-DL-002", "autostart enable validates bundle identity, directory ownership, and existing plist, then atomically publishes mode 0600 Aqua RunAtLoad plist without credentials or launching app")
+  action autostart_enable(bundle_valid: Bool, dirs_safe: Bool, xdg_valid: Bool) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not bundle_valid or not dirs_safe or not xdg_valid or plist_state == UnsafeOrUnrelated {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      plist_state = ValidManaged
+      plist_mode_0600 = true
+      plist_has_credentials = false
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+    ensures not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-003", "autostart disable removes only a validated GlossShift plist, is a no-op when absent, refuses unsafe plists, and never quits a running app")
+  action autostart_disable(dirs_safe: Bool) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not dirs_safe or plist_state == UnsafeOrUnrelated {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      plist_state = Absent
+      plist_mode_0600 = false
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+    ensures not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-004", "autostart status inspects plist and bundle validity without modifying files or starting the GUI")
+  action autostart_status(dirs_safe: Bool, bundle_valid: Bool) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not dirs_safe or plist_state == UnsafeOrUnrelated or(plist_state == ValidManaged and not bundle_valid) {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+  }
+
+  @requirement("REQ-DL-005", "Starting NSH desktop acquires a new connection scope for tray and shortcuts; --background keeps the popup hidden without activating it")
+  action start_desktop(background: Bool, tray_ok: Bool, hotkeys_ok: Bool) {
+    requires app_state == Stopped
+    requires active_scope_id < 10
+
+    if tray_ok and hotkeys_ok {
+      active_scope_id = active_scope_id + 1
+      tray_owner_scope = active_scope_id + 1
+      hotkeys_owner_scope = active_scope_id + 1
+      if background {
+        app_state = RunningHidden
+        background_activated_window = false
+      }
+
+      else {
+        app_state = RunningVisible
+      }
+    }
+
+    else {
+      app_state = Stopped
+    }
+
+    ensures not background_activated_window
+  }
+
+  @requirement("REQ-DL-006", "Reloading the NSH controller replaces the connection scope so delayed teardown of an older scope cannot unregister current tray or shortcuts")
+  action reload_connection_scope() {
+    requires app_state == RunningHidden or app_state == RunningVisible
+    requires active_scope_id < 10
+
+    active_scope_id = active_scope_id + 1
+    tray_owner_scope = active_scope_id + 1
+    hotkeys_owner_scope = active_scope_id + 1
+
+    ensures tray_owner_scope == active_scope_id
+    ensures hotkeys_owner_scope == active_scope_id
+  }
+
+  @requirement("REQ-DL-007", "A delayed teardown from an older connection scope is a no-op on the current scope's tray and shortcuts")
+  action teardown_stale_scope() {
+    requires active_scope_id > 1
+    stale_scope_removed_current_resources = false
+    ensures not stale_scope_removed_current_resources
+  }
+
+  @requirement("REQ-DL-008", "Closing the popup hides it without destroying the engine, tray, or global shortcuts")
+  action close_popup() {
+    requires app_state == RunningVisible
+    app_state = RunningHidden
+    ensures app_state == RunningHidden
+    ensures tray_owner_scope == active_scope_id
+    ensures hotkeys_owner_scope == active_scope_id
+  }
+
+  @requirement("REQ-DL-009", "Activating a shortcut or tray action reveals the hidden popup")
+  action reveal_popup() {
+    requires app_state == RunningHidden
+    app_state = RunningVisible
+    ensures app_state == RunningVisible
+  }
+
+  @requirement("REQ-DL-010", "Quitting via menu-bar Quit or Cmd+Q stops the desktop app and releases tray and global shortcuts")
+  action quit_desktop() {
+    requires app_state == RunningHidden or app_state == RunningVisible
+    app_state = Stopped
+    tray_owner_scope = 0
+    hotkeys_owner_scope = 0
+    ensures app_state == Stopped
+    ensures tray_owner_scope == 0
+    ensures hotkeys_owner_scope == 0
+  }
+
+  @requirement("REQ-DL-INV-001", "Autostart commands never load translation config, never touch a running app, and never modify unsafe or unrelated plists")
+  invariant AutostartSideEffectIsolation {
+    not autostart_loaded_translation_config and
+    not autostart_touched_running_app and
+    not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-INV-002", "Managed LaunchAgent plists are always mode 0600 and never contain credentials")
+  invariant ManagedPlistSecurity {
+    (plist_state == ValidManaged) =>(plist_mode_0600 and not plist_has_credentials)
+  }
+
+  @requirement("REQ-DL-INV-003", "Background launch never activates the popup window, and a running desktop always owns its current scope's tray and shortcuts")
+  invariant RunningDesktopScopeIntegrity {
+    active_scope_id >= 0 and
+    not background_activated_window and
+    not stale_scope_removed_current_resources and(
+    (app_state == RunningHidden or app_state == RunningVisible) =>(
+    active_scope_id > 0 and
+    tray_owner_scope == active_scope_id and
+    hotkeys_owner_scope == active_scope_id
+    )
+    ) and(
+    app_state == Stopped =>(tray_owner_scope == 0 and hotkeys_owner_scope == 0)
+    )
+  }
+}
