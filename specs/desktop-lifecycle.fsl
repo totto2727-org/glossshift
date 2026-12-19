@@ -1,0 +1,199 @@
+// Formal specification of GlossShift macOS desktop lifecycle and LaunchAgent autostart.
+// Mirrors src/autostart.rs, src/main.rs, and src/tray.rs:
+// - `glossshift autostart enable|disable|status` manages ~/Library/LaunchAgents/com.totto2727.glossshift.plist
+//   without loading translation config, starting GUI, calling launchctl, or launching/quitting the app
+// - Autostart refuses unsafe directories, symlinks, or unrelated/modified plists without overwriting or deleting them
+// - Autostart saves only absolute XDG_CONFIG_HOME (never API keys or other environment variables)
+// - Desktop startup installs the tray icon on the main thread, registers global shortcuts,
+//   and opens the popup hidden/unfocused when `--background` is set
+// - Closing the popup hides it (`popup_should_close() == false`), keeping tray and global shortcuts active
+// - Quitting via Cmd+Q or tray "Quit GlossShift" terminates the app and releases resources
+
+@requirement("REQ-DL-000", "macOS LaunchAgent autostart safety and GPUI desktop popup/tray lifecycle")
+spec DesktopLifecycle {
+  enum PlistState {
+    Absent,
+    ValidManaged,
+    UnsafeOrUnrelated
+  }
+
+  enum AppState {
+    Stopped,
+    RunningHidden,
+    RunningVisible
+  }
+
+  enum LastAutostartResult {
+    NoAutostartOp,
+    AutostartOk,
+    AutostartRejected
+  }
+
+  state {
+    plist_state: PlistState,
+    plist_mode_0600: Bool,
+    plist_has_credentials: Bool,
+    plist_has_keep_alive: Bool,
+    app_state: AppState,
+    tray_installed: Bool,
+    hotkeys_registered: Bool,
+    autostart_loaded_translation_config: Bool,
+    autostart_touched_running_app: Bool,
+    unsafe_plist_modified: Bool,
+    last_autostart_result: LastAutostartResult
+  }
+
+  init {
+    plist_state = Absent
+    plist_mode_0600 = false
+    plist_has_credentials = false
+    plist_has_keep_alive = false
+    app_state = Stopped
+    tray_installed = false
+    hotkeys_registered = false
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+    unsafe_plist_modified = false
+    last_autostart_result = NoAutostartOp
+  }
+
+  @requirement("REQ-DL-001", "Observe an external unsafe, symlinked, or unrelated file at the LaunchAgent path")
+  action observe_unsafe_plist() {
+    requires plist_state == Absent
+    plist_state = UnsafeOrUnrelated
+    ensures plist_state == UnsafeOrUnrelated
+  }
+
+  @requirement("REQ-DL-002", "autostart enable validates bundle, directory safety, and existing plist, then atomically writes mode 0600 Aqua RunAtLoad plist without credentials or launching app")
+  action autostart_enable(
+  bundle_valid: Bool,
+  dirs_safe: Bool,
+  xdg_valid: Bool
+  ) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not bundle_valid or not dirs_safe or not xdg_valid or plist_state == UnsafeOrUnrelated {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      plist_state = ValidManaged
+      plist_mode_0600 = true
+      plist_has_credentials = false
+      plist_has_keep_alive = false
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+    ensures not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-003", "autostart disable removes only a validated GlossShift plist, is a no-op when absent, refuses unsafe plists, and never quits a running app")
+  action autostart_disable(dirs_safe: Bool) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not dirs_safe or plist_state == UnsafeOrUnrelated {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      plist_state = Absent
+      plist_mode_0600 = false
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+    ensures not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-004", "autostart status inspects the plist and bundle validity without modifying files or starting the GUI")
+  action autostart_status(dirs_safe: Bool, bundle_valid: Bool) {
+    autostart_loaded_translation_config = false
+    autostart_touched_running_app = false
+
+    if not dirs_safe or plist_state == UnsafeOrUnrelated or(plist_state == ValidManaged and not bundle_valid) {
+      last_autostart_result = AutostartRejected
+    }
+
+    else {
+      last_autostart_result = AutostartOk
+    }
+
+    ensures not autostart_loaded_translation_config
+    ensures not autostart_touched_running_app
+  }
+
+  @requirement("REQ-DL-005", "Starting glossshift installs the tray icon and global shortcuts; --background keeps the popup hidden and unfocused")
+  action start_app(background: Bool, tray_ok: Bool, hotkeys_ok: Bool) {
+    requires app_state == Stopped
+
+    if not tray_ok or not hotkeys_ok {
+      app_state = Stopped
+      tray_installed = false
+      hotkeys_registered = false
+    }
+
+    else {
+      tray_installed = true
+      hotkeys_registered = true
+      if background {
+        app_state = RunningHidden
+      }
+
+      else {
+        app_state = RunningVisible
+      }
+    }
+
+    ensures(app_state != Stopped) =>(tray_installed and hotkeys_registered)
+  }
+
+  @requirement("REQ-DL-006", "Closing the popup window hides it without quitting the app or dropping tray icon and global shortcuts")
+  action close_popup() {
+    requires app_state == RunningVisible
+    app_state = RunningHidden
+    ensures app_state == RunningHidden
+    ensures tray_installed and hotkeys_registered
+  }
+
+  @requirement("REQ-DL-007", "Pressing a global translation shortcut reveals and activates the popup window")
+  action reveal_via_shortcut() {
+    requires app_state == RunningHidden or app_state == RunningVisible
+    app_state = RunningVisible
+    ensures app_state == RunningVisible
+  }
+
+  @requirement("REQ-DL-008", "Quitting via Cmd+Q or tray Quit GlossShift stops the app and releases tray and global shortcuts")
+  action quit_app() {
+    requires app_state == RunningHidden or app_state == RunningVisible
+    app_state = Stopped
+    tray_installed = false
+    hotkeys_registered = false
+    ensures app_state == Stopped
+    ensures not tray_installed and not hotkeys_registered
+  }
+
+  @requirement("REQ-DL-INV-001", "Autostart commands never load translation config, never touch a running app, and never modify unsafe plists")
+  invariant AutostartIsolation {
+    not autostart_loaded_translation_config and not autostart_touched_running_app and not unsafe_plist_modified
+  }
+
+  @requirement("REQ-DL-INV-002", "Managed LaunchAgent plist always has mode 0600, no credentials, and no KeepAlive")
+  invariant ManagedPlistSecurity {
+    (plist_state == ValidManaged) =>(plist_mode_0600 and not plist_has_credentials and not plist_has_keep_alive)
+  }
+
+  @requirement("REQ-DL-INV-003", "A running desktop app always retains both its menu bar tray icon and global shortcuts")
+  invariant RunningResourcesRetained {
+    (app_state != Stopped) =>(tray_installed and hotkeys_registered)
+  }
+
+  @requirement("REQ-DL-INV-004", "A stopped desktop app holds neither a tray icon nor global shortcuts")
+  invariant StoppedResourcesReleased {
+    (app_state == Stopped) =>(not tray_installed and not hotkeys_registered)
+  }
+}
