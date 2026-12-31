@@ -1,0 +1,101 @@
+-- Pure config.toml parsing and validation for desktop popup settings.
+
+pub(all) record ShortcutConfig {
+  keys : String,
+  targetLanguage : String
+}
+
+pub(all) record WindowConfig {
+  width : F64,
+  height : F64,
+  minWidth : F64,
+  minHeight : F64
+}
+
+pub(all) record DesktopSettings {
+  shortcuts : Array ShortcutConfig,
+  window : WindowConfig
+}
+
+pub fn defaultToml : Unit -> String
+pub fn defaultToml () =
+  "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 560\nheight = 360\nmin_width = 320\nmin_height = 180\n"
+
+fn desktopInvalid : String -> Result a ConfigError
+fn desktopInvalid msg =
+  Err (ConfigError { code = InvalidConfig, message = msg })
+
+fn roundF32 : F64 -> F64
+fn roundF32 v =
+  @float.fromF32 (@float.toF32 v)
+
+fn isFiniteWithinLimit : F64 -> Bool
+fn isFiniteWithinLimit v =
+  @float.isFinite v && v <= 2147483647.0
+
+fn isValidShortcut : ShortcutConfig -> Bool
+fn isValidShortcut item =
+  @str.len item.keys > 0 && @str.len (@str.trim item.targetLanguage) > 0
+
+pub fn validateDesktopSettings : DesktopSettings -> Result DesktopSettings ConfigError
+pub fn validateDesktopSettings settings =
+  let w = roundF32 settings.window.width
+  let h = roundF32 settings.window.height
+  let mw = roundF32 settings.window.minWidth
+  let mh = roundF32 settings.window.minHeight
+  let shortcutsValid =
+    @array.fold (\ok item -> ok && isValidShortcut item) true settings.shortcuts
+  if not (isFiniteWithinLimit w && isFiniteWithinLimit h && isFiniteWithinLimit mw && isFiniteWithinLimit mh) then
+    desktopInvalid "window size must contain finite values within native window limits"
+  else if w <= 0.0 || h <= 0.0 || mw <= 0.0 || mh <= 0.0 || w < mw || h < mh then
+    desktopInvalid "window size must be positive and at least its minimum size"
+  else if @array.len settings.shortcuts == 0 || not shortcutsValid then
+    desktopInvalid "at least one shortcut with a non-empty target_language is required"
+  else
+    Ok (DesktopSettings {
+      shortcuts = settings.shortcuts,
+      window = WindowConfig {
+        width = w,
+        height = h,
+        minWidth = mw,
+        minHeight = mh
+      }
+    })
+
+record RawShortcutConfig {
+  keys : String,
+  target_language : String
+} deriving (Schema(unknownFields = "ignore"))
+
+record RawWindowConfig {
+  width : F64,
+  height : F64,
+  min_width : F64,
+  min_height : F64
+} deriving (Schema(unknownFields = "ignore"))
+
+record RawDesktopConfig {
+  shortcuts : Array RawShortcutConfig,
+  window : RawWindowConfig
+} deriving (Schema(unknownFields = "ignore"))
+
+fn fromRawShortcut : RawShortcutConfig -> ShortcutConfig
+fn fromRawShortcut raw =
+  ShortcutConfig {
+    keys = raw.keys,
+    targetLanguage = raw.target_language
+  }
+
+pub fn parseDesktopConfigToml : String -> Result DesktopSettings ConfigError
+pub fn parseDesktopConfigToml raw =
+  match @toml.decode RawDesktopConfig.schema raw with
+    | Err _ -> desktopInvalid "GlossShift config.toml is invalid"
+    | Ok decoded ->
+      let shortcuts = @array.map fromRawShortcut decoded.shortcuts
+      let window = WindowConfig {
+        width = decoded.window.width,
+        height = decoded.window.height,
+        minWidth = decoded.window.min_width,
+        minHeight = decoded.window.min_height
+      }
+      validateDesktopSettings (DesktopSettings { shortcuts = shortcuts, window = window })

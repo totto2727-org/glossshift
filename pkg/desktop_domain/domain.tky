@@ -1,0 +1,251 @@
+-- Pure desktop popup state machine, branded RequestId, and stale-event isolation.
+
+pub record RequestId {
+  raw : String
+}
+
+pub fn makeRequestId : String -> Option RequestId
+pub fn makeRequestId raw =
+  if @str.len raw == 0 then None
+  else Some (RequestId { raw = raw })
+
+pub fn formatDesktopRequestId : Int -> Int -> RequestId
+pub fn formatDesktopRequestId generation sequence =
+  RequestId { raw = "desktop-" ++ @int.toString generation ++ "-" ++ @int.toString sequence }
+
+pub fn requestIdText : RequestId -> String
+pub fn requestIdText id = id.raw
+
+pub fn requestIdEq : RequestId -> RequestId -> Bool
+pub fn requestIdEq a b = a.raw == b.raw
+
+pub(all) type DisplayMode =
+  | Markdown
+  | Plain
+
+pub(all) type Pane =
+  | Source
+  | Translation
+
+pub(all) type Phase =
+  | Ready
+  | Streaming RequestId
+  | Complete
+  | Error
+
+pub(all) record PopupState {
+  phase : Phase,
+  mode : DisplayMode,
+  sourceText : String,
+  output : String,
+  status : String
+}
+
+pub(all) type TranslationEvent =
+  | Started RequestId String
+  | Delta RequestId String
+  | Finished RequestId
+  | Failed RequestId String
+
+pub(all) type ControllerMessage =
+  | MsgEvent TranslationEvent
+  | MsgRequest RequestId String
+  | MsgRequestCaptured RequestId String String
+  | MsgCaptured RequestId String
+  | MsgCancel
+  | MsgSetMode DisplayMode
+  | MsgCopy Pane
+  | MsgCopied
+  | MsgHide
+  | MsgQuit
+  | MsgActionFailed String
+  | MsgRevealFailed String
+
+pub(all) type Directive =
+  | DirStart RequestId String
+  | DirStartCaptured RequestId String String
+  | DirStop
+  | DirCopy String
+  | DirReveal
+  | DirHide
+  | DirQuit
+
+pub(all) record Transition {
+  state : PopupState,
+  directives : Array Directive
+}
+
+pub fn defaultGuidance : Unit -> String
+pub fn defaultGuidance () =
+  "Select text in any application, then press a configured shortcut."
+
+pub fn initialState : String -> String -> PopupState
+pub fn initialState status guidance =
+  PopupState {
+    phase = Ready,
+    mode = Markdown,
+    sourceText = "No text captured yet.",
+    output = guidance,
+    status = status
+  }
+
+pub fn failState : PopupState -> String -> PopupState
+pub fn failState st message =
+  PopupState {
+    phase = Error,
+    mode = st.mode,
+    sourceText = st.sourceText,
+    output = message,
+    status = "Action required"
+  }
+
+pub fn paneText : PopupState -> Pane -> String
+pub fn paneText st pane =
+  match pane with
+    | Source -> st.sourceText
+    | Translation -> st.output
+
+fn eventMatchesActive : PopupState -> RequestId -> Bool
+fn eventMatchesActive st id =
+  match st.phase with
+    | Streaming activeId -> requestIdEq activeId id
+    | _ -> false
+
+fn eventId : TranslationEvent -> RequestId
+fn eventId ev =
+  match ev with
+    | Started id _ -> id
+    | Delta id _ -> id
+    | Finished id -> id
+    | Failed id _ -> id
+
+pub fn acceptEvent : PopupState -> TranslationEvent -> PopupState
+pub fn acceptEvent st ev =
+  if not (eventMatchesActive st (eventId ev)) then st
+  else
+    match ev with
+      | Started _ source ->
+        PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          sourceText = source,
+          output = "",
+          status = st.status
+        }
+      | Delta _ text ->
+        PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          sourceText = st.sourceText,
+          output = st.output ++ text,
+          status = st.status
+        }
+      | Finished _ ->
+        PopupState {
+          phase = Complete,
+          mode = st.mode,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = "Translation complete"
+        }
+      | Failed _ message ->
+        failState st message
+
+fn startState : PopupState -> RequestId -> String -> PopupState
+fn startState st id targetLanguage =
+  PopupState {
+    phase = Streaming id,
+    mode = st.mode,
+    sourceText = st.sourceText,
+    output = "",
+    status = "Translating to " ++ targetLanguage
+  }
+
+fn unchanged : PopupState -> Transition
+fn unchanged st = Transition { state = st, directives = [] }
+
+pub fn transition : PopupState -> ControllerMessage -> Transition
+pub fn transition st msg =
+  match msg with
+    | MsgEvent ev ->
+      match ev with
+        | Failed id _ ->
+          if not (eventMatchesActive st id) then unchanged st
+          else Transition { state = acceptEvent st ev, directives = [DirReveal] }
+        | _ ->
+          Transition { state = acceptEvent st ev, directives = [] }
+    | MsgRequest id targetLanguage ->
+      Transition {
+        state = startState st id targetLanguage,
+        directives = [DirStart id targetLanguage]
+      }
+    | MsgRequestCaptured id targetLanguage text ->
+      let started = startState st id targetLanguage
+      let next = PopupState {
+        phase = started.phase,
+        mode = started.mode,
+        sourceText = text,
+        output = started.output,
+        status = started.status
+      }
+      Transition {
+        state = next,
+        directives = [DirStartCaptured id targetLanguage text]
+      }
+    | MsgCaptured id source ->
+      if eventMatchesActive st id then
+        let next = PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          sourceText = source,
+          output = st.output,
+          status = st.status
+        }
+        Transition { state = next, directives = [DirReveal] }
+      else
+        unchanged st
+    | MsgCancel ->
+      let next =
+        match st.phase with
+          | Streaming _ ->
+            PopupState {
+              phase = Ready,
+              mode = st.mode,
+              sourceText = st.sourceText,
+              output = st.output,
+              status = "Translation cancelled"
+            }
+          | _ -> st
+      Transition { state = next, directives = [DirStop] }
+    | MsgSetMode mode ->
+      Transition {
+        state = PopupState {
+          phase = st.phase,
+          mode = mode,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = st.status
+        },
+        directives = []
+      }
+    | MsgCopy pane ->
+      Transition { state = st, directives = [DirCopy (paneText st pane)] }
+    | MsgCopied ->
+      Transition {
+        state = PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = "Text copied"
+        },
+        directives = []
+      }
+    | MsgHide ->
+      Transition { state = st, directives = [DirHide] }
+    | MsgQuit ->
+      Transition { state = st, directives = [DirQuit] }
+    | MsgActionFailed message ->
+      Transition { state = failState st message, directives = [DirStop, DirReveal] }
+    | MsgRevealFailed message ->
+      Transition { state = failState st message, directives = [DirStop] }

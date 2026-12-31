@@ -1,0 +1,9 @@
+is_main false
+import {
+  "std/plist"
+  "std/platform"
+  "std/unicode"
+}
+test_import {
+  "std/platform_native"
+}

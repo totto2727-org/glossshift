@@ -1,0 +1,74 @@
+-- Pure parsing and env-over-bundle precedence for bundled Contents/Resources/runtime.json.
+
+pub(all) record BundleRuntimeConfig {
+  llamaServer : Option String,
+  sslCertFile : Option String
+}
+
+pub(all) record ResolvedDesktopRuntime {
+  executable : String,
+  sslCertFile : Option String
+}
+
+pub fn emptyBundleRuntimeConfig : Unit -> BundleRuntimeConfig
+pub fn emptyBundleRuntimeConfig () =
+  BundleRuntimeConfig {
+    llamaServer = None,
+    sslCertFile = None
+  }
+
+fn nonEmptyString : Option String -> Option String
+fn nonEmptyString opt =
+  match opt with
+    | Some s -> if @str.len s > 0 then Some s else None
+    | None -> None
+
+fn decodeOptionalRuntimeString : Map String @json.JsonValue -> String -> Result (Option String) String
+fn decodeOptionalRuntimeString obj key =
+  match @map.getOpt obj key with
+    | None -> Ok None
+    | Some @json.JNull -> Ok None
+    | Some (@json.JString s) -> Ok (nonEmptyString (Some s))
+    | Some _ -> Err "Invalid bundled runtime.json configuration."
+
+pub fn parseBundleRuntimeJson : String -> Result BundleRuntimeConfig String
+pub fn parseBundleRuntimeJson raw =
+  match @json.parse raw with
+    | Ok (@json.JObject obj) ->
+      match (
+        decodeOptionalRuntimeString obj "llamaServer",
+        decodeOptionalRuntimeString obj "sslCertFile"
+      ) with
+        | (Ok llamaServer, Ok sslCertFile) ->
+          Ok (BundleRuntimeConfig {
+            llamaServer = llamaServer,
+            sslCertFile = sslCertFile
+          })
+        | _ -> Err "Invalid bundled runtime.json configuration."
+    | _ -> Err "Invalid bundled runtime.json configuration."
+
+fn pickFirstNonEmpty : Option String -> Option String -> Option String
+fn pickFirstNonEmpty preferred fallback =
+  match nonEmptyString preferred with
+    | Some v -> Some v
+    | None -> nonEmptyString fallback
+
+pub fn resolveDesktopRuntime :
+  Option BundleRuntimeConfig ->
+  Option String ->
+  Option String ->
+  ResolvedDesktopRuntime
+pub fn resolveDesktopRuntime bundled envLlamaServer envSslCertFile =
+  let base =
+    match bundled with
+      | Some cfg -> cfg
+      | None -> emptyBundleRuntimeConfig ()
+  let executable =
+    match pickFirstNonEmpty envLlamaServer base.llamaServer with
+      | Some exe -> exe
+      | None -> "llama-server"
+  let sslCertFile = pickFirstNonEmpty envSslCertFile base.sslCertFile
+  ResolvedDesktopRuntime {
+    executable = executable,
+    sslCertFile = sslCertFile
+  }

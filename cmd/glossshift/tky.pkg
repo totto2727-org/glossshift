@@ -1,0 +1,20 @@
+is_main true
+supported_targets ["native"]
+import {
+  "std/clipboard"
+  "std/http_native"
+  "std/platform"
+  "std/platform_native"
+  "std/pubsub"
+  "std/ui_desktop"
+  "std/ui_desktop_macos"
+  "totto2727/glossshift/pkg/autostart"
+  "totto2727/glossshift/pkg/config"
+  "totto2727/glossshift/pkg/desktop_bridge"
+  "totto2727/glossshift/pkg/desktop_controller"
+  "totto2727/glossshift/pkg/desktop_domain"
+  "totto2727/glossshift/pkg/inference"
+  "totto2727/glossshift/pkg/model"
+  "totto2727/glossshift/pkg/prompt"
+  "totto2727/glossshift/pkg/selection"
+}

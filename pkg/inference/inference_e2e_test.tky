@@ -1,0 +1,370 @@
+-- Loopback mock llama-server E2E tests for pkg/inference.
+
+fn e2eMkCfg : @models.PromptKind -> String -> String -> Int -> Int -> @config.LocalConfig
+fn e2eMkCfg kind uri sha ctx maxTok =
+  @config.LocalConfig {
+    sourceLanguage = "auto",
+    model = @models.ModelSource {
+      prompt = kind,
+      sha256 = sha,
+      supportedLanguages = None,
+      uri = uri
+    },
+    cacheDirectory = "/tmp/unused",
+    contextSize = ctx,
+    maxTokens = maxTok
+  }
+
+fn emptyLoopbackSrv : Unit -> @http_native.LoopbackServerHandle
+fn emptyLoopbackSrv () =
+  @http_native.LoopbackServerHandle { serverHandle = 0, bindAddr = "", port = 0, workers = 0, scheme = "", baseUrl = "" }
+
+fn emptyPoll : Unit -> @http_native.LoopbackPolledRequest
+fn emptyPoll () =
+  @http_native.LoopbackPolledRequest {
+    hasRequest = false, requestId = 0, method = "", rawPath = "", httpVersion = "",
+    headers = @map.empty (), body = ""
+  }
+
+fn serveMockLlama :
+  @http_native.LoopbackServerHandle -> Ref -> String -> String -> Ref -> Ref -> Ref -> Unit with { Ffi, Mut, Async, Clock }
+fn serveMockLlama srv stop expectedKey promptMode authOkSaw sawUntrustedUser sawTemplate =
+  if @ref.get stop != 0 then ()
+  else
+    let req =
+      @http_native.pollLoopbackRequest srv 0 0
+        |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> emptyPoll ()
+    if req.hasRequest then
+      let authHdr = @map.getOr req.headers "authorization" ""
+      let authed = authHdr == ("Bearer " ++ expectedKey)
+      let _ = if not authed then @ref.set authOkSaw 0 else ()
+      let (status, hdrs, body) =
+        if not authed then
+          (401, @map.empty (), "{\"error\":\"unauthorized\"}")
+        else if req.rawPath == "/health" then
+          (200, @map.fromArray [("content-type", "application/json")], "{\"status\":\"ok\"}")
+        else if req.rawPath == "/props" then
+          let bos = if promptMode == "plamo" then "<|plamo:bos|>" else "<bos>"
+          let tmpl = if promptMode == "chat" then "{{ messages }}" else ""
+          (200, @map.fromArray [("content-type", "application/json")], "{\"bos_token\":\"" ++ bos ++ "\",\"chat_template\":\"" ++ tmpl ++ "\"}")
+        else if req.rawPath == "/v1/models" then
+          (200, @map.fromArray [("content-type", "application/json")], "{\"data\":[{\"meta\":{\"n_ctx\":4096,\"n_ctx_train\":4096}}]}")
+        else if req.rawPath == "/apply-template" then
+          let _ = @ref.set sawTemplate 1
+          let rendered =
+            match @json.parse req.body with
+              | Ok obj ->
+                match @json.getField obj "messages" with
+                  | Some (@json.JArray msgs) ->
+                    match @array.get msgs 1 with
+                      | Some userObj ->
+                        match @json.getField userObj "content" with
+                          | Some (@json.JString marker) -> "<|sys|> " ++ marker ++ " <|end|>"
+                          | _ -> "ERR"
+                      | None -> "ERR"
+                  | _ -> "ERR"
+              | Err _ -> "ERR"
+          (200, @map.fromArray [("content-type", "application/json")], @json.stringify (@json.JObject (@map.fromArray [("prompt", @json.JString rendered)])))
+        else if req.rawPath == "/tokenize" then
+          let tokJson =
+            match @json.parse req.body with
+              | Ok obj ->
+                let c =
+                  match @json.getField obj "content" with
+                    | Some (@json.JString s) -> s
+                    | _ -> ""
+                let ps =
+                  match @json.getField obj "parse_special" with
+                    | Some (@json.JBool b) -> b
+                    | _ -> false
+                let _ = if c == "Hello" && not ps then @ref.set sawUntrustedUser 1 else ()
+                if c == "<|plamo:bos|>" || c == "<bos>" then "{\"tokens\":[1]}"
+                else if c == "<|plamo:tag|>" then "{\"tokens\":[2]}"
+                else if c == "" then "{\"tokens\":[1]}"
+                else "{\"tokens\":[10,11]}"
+              | Err _ -> "{\"tokens\":[]}"
+          (200, @map.fromArray [("content-type", "application/json")], tokJson)
+        else if req.rawPath == "/completion" then
+          let sse =
+            "data: {\"content\":\"Kon\",\"stop\":false}\n\n"
+              ++ "data: {\"content\":\"nichiwa\",\"stop\":false}\n\n"
+              ++ "data: {\"content\":\"\",\"stop\":true,\"stop_type\":\"eos\"}\n\n"
+          (200, @map.fromArray [("content-type", "text/event-stream")], sse)
+        else
+          (404, @map.empty (), "not found")
+      let _ =
+        @http_native.respondLoopbackRequest srv req.requestId status hdrs body
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+      serveMockLlama srv stop expectedKey promptMode authOkSaw sawUntrustedUser sawTemplate
+    else
+      let _ = @clock.sleepMs 2
+      serveMockLlama srv stop expectedKey promptMode authOkSaw sawUntrustedUser sawTemplate
+
+test "mock llama-server loopback validates bearer auth, plamo and chat tokenization, and SSE streaming" =
+  let srvCfgBase = @http_native.defaultLoopbackServerConfig ()
+  let srvCfg = @http_native.LoopbackServerConfig {
+    bindAddr = "127.0.0.1",
+    port = 0,
+    workers = 1,
+    certPem = "",
+    keyPem = "",
+    enableH2 = false,
+    maxConcurrentStreams = srvCfgBase.maxConcurrentStreams,
+    maxResetStreamsPerWindow = srvCfgBase.maxResetStreamsPerWindow,
+    resetWindowMs = srvCfgBase.resetWindowMs,
+    maxContinuationFrames = srvCfgBase.maxContinuationFrames,
+    maxHeaderListSize = srvCfgBase.maxHeaderListSize,
+    maxHeaderCount = srvCfgBase.maxHeaderCount,
+    maxDynamicTableSize = srvCfgBase.maxDynamicTableSize,
+    maxDecodedHeaderBytes = srvCfgBase.maxDecodedHeaderBytes
+  }
+  let srv =
+    @http_native.startLoopbackServer srvCfg
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> emptyLoopbackSrv ()
+  let stop = @ref.new 0
+  let authOk = @ref.new 1
+  let sawUntrusted = @ref.new 0
+  let sawTemplate = @ref.new 0
+  let key = "0123456789abcdef0123456789abcdef"
+
+  -- Run plamo mode
+  let (_, plamoRes) =
+    @fiber.zip
+      (\() -> serveMockLlama srv stop key "plamo" authOk sawUntrusted sawTemplate)
+      (\() ->
+        let ls = @inference.LocalServer { origin = srv.baseUrl, key = key }
+        let cfg = e2eMkCfg @models.Plamo "file:///m.gguf" "0000000000000000000000000000000000000000000000000000000000000000" 1024 512
+        let res =
+          (
+            let _ = @inference.validateServer ls cfg
+            let msgs = [@prompt.Message { role = @prompt.System, content = "sys" }, @prompt.Message { role = @prompt.User, content = "Hello" }]
+            let tok = @inference.tokenizePrompt ls cfg msgs
+            let acc = @queue.bounded 1
+            let _ = @queue.offer acc ""
+            let _ =
+              @inference.streamCompletion ls (@inference.CompletionRequest { budget = 64, stops = tok.stops, tokens = tok.tokens }) (@http_native.noCancelToken ()) (\delta ->
+                let prev = @queue.take acc
+                let _ = @queue.offer acc (prev ++ delta)
+                ())
+            Ok (@queue.take acc)
+          ) |> catch | @inference.TranslationError { code = _, message } -> Err message
+        let _ = @ref.set stop 1
+        res)
+  let _ =
+    match plamoRes with
+      | Ok s -> @test.assertEq s "Konnichiwa"
+      | Err m -> @test.assertEq ("PLAMO_ERR:" ++ m) "Konnichiwa"
+  let _ = @test.assertEq (@ref.get authOk) 1
+  let _ = @test.assertEq (@ref.get sawUntrusted) 1
+  let _ = @http_native.closeLoopbackServer srv
+
+  -- Run chat mode
+  let srv2 =
+    @http_native.startLoopbackServer srvCfg
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> emptyLoopbackSrv ()
+  let stop2 = @ref.new 0
+  let sawTemplate2 = @ref.new 0
+  let (_, chatRes) =
+    @fiber.zip
+      (\() -> serveMockLlama srv2 stop2 key "chat" authOk sawUntrusted sawTemplate2)
+      (\() ->
+        let ls = @inference.LocalServer { origin = srv2.baseUrl, key = key }
+        let cfg = e2eMkCfg @models.Chat "file:///m.gguf" "0000000000000000000000000000000000000000000000000000000000000000" 1024 512
+        let res =
+          (
+            let _ = @inference.validateServer ls cfg
+            let msgs = [@prompt.Message { role = @prompt.System, content = "sys" }, @prompt.Message { role = @prompt.User, content = "Hello" }]
+            let tok = @inference.tokenizePrompt ls cfg msgs
+            Ok (@array.len tok.tokens)
+          ) |> catch | @inference.TranslationError { code = _, message } -> Err message
+        let _ = @ref.set stop2 1
+        res)
+  let _ = @http_native.closeLoopbackServer srv2
+  let _ = @test.assertEq (@ref.get sawTemplate2) 1
+  match chatRes with
+    | Ok n -> @test.assertEq n 7
+    | Err m -> @test.assertEq ("CHAT_ERR:" ++ m) ""
+
+fn serveDynamicLlama :
+  @http_native.LoopbackServerHandle -> Ref -> String -> Ref -> Ref -> Unit with { @platform.FileSystem, Ffi, Mut, Async, Clock }
+fn serveDynamicLlama srv stop keyMarkerFile authFailRef reqCountRef =
+  if @ref.get stop != 0 then ()
+  else
+    let req =
+      @http_native.pollLoopbackRequest srv 0 0
+        |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> emptyPoll ()
+    if req.hasRequest then
+      let _ = @ref.set reqCountRef (@ref.get reqCountRef + 1)
+      let expectedKey =
+        if @platform.FileSystem.exists keyMarkerFile then
+          @str.trim (@platform.FileSystem.readFile keyMarkerFile |> catch | @platform.PlatformError { kind = _, message = _ } -> "")
+        else ""
+      let authHdr = @map.getOr req.headers "authorization" ""
+      let authed = @str.len expectedKey == 64 && authHdr == ("Bearer " ++ expectedKey)
+      let _ = if not authed then @ref.set authFailRef 1 else ()
+      let (status, hdrs, body) =
+        if not authed then
+          (401, @map.empty (), "{\"error\":\"unauthorized\"}")
+        else if req.rawPath == "/health" then
+          (200, @map.fromArray [("content-type", "application/json")], "{\"status\":\"ok\"}")
+        else if req.rawPath == "/props" then
+          (200, @map.fromArray [("content-type", "application/json")], "{\"bos_token\":\"<|plamo:bos|>\",\"chat_template\":\"\"}")
+        else if req.rawPath == "/v1/models" then
+          (200, @map.fromArray [("content-type", "application/json")], "{\"data\":[{\"meta\":{\"n_ctx\":4096,\"n_ctx_train\":4096}}]}")
+        else if req.rawPath == "/tokenize" then
+          let tokJson =
+            match @json.parse req.body with
+              | Ok obj ->
+                let c =
+                  match @json.getField obj "content" with
+                    | Some (@json.JString s) -> s
+                    | _ -> ""
+                if c == "<|plamo:bos|>" then "{\"tokens\":[1]}"
+                else if c == "<|plamo:tag|>" then "{\"tokens\":[2]}"
+                else "{\"tokens\":[10,11]}"
+              | Err _ -> "{\"tokens\":[]}"
+          (200, @map.fromArray [("content-type", "application/json")], tokJson)
+        else if req.rawPath == "/completion" then
+          let sse =
+            "data: {\"content\":\"Kon\",\"stop\":false}\n\n"
+              ++ "data: {\"content\":\"nichiwa\",\"stop\":false}\n\n"
+              ++ "data: {\"content\":\"\",\"stop\":true,\"stop_type\":\"eos\"}\n\n"
+          (200, @map.fromArray [("content-type", "text/event-stream")], sse)
+        else
+          (404, @map.empty (), "not found")
+      let _ =
+        @http_native.respondLoopbackRequest srv req.requestId status hdrs body
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+      serveDynamicLlama srv stop keyMarkerFile authFailRef reqCountRef
+    else
+      let _ = @clock.sleepMs 2
+      serveDynamicLlama srv stop keyMarkerFile authFailRef reqCountRef
+
+fn transCodeLabel : @inference.TranslationErrorCode -> String
+fn transCodeLabel code =
+  match code with
+    | @inference.InvalidRequest -> "InvalidRequest"
+    | _ -> "Other"
+
+fn runScriptedTestBody :
+  String -> @http_native.LoopbackServerHandle -> Ref -> Ref -> Ref -> (Result Unit String, Result (Result Unit String, Bool, String, String) String) ! [@platform.PlatformError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+fn runScriptedTestBody dir srv stop authFail reqCount =
+  let modelPath = @platform.pathJoin dir "fake.gguf"
+  let _ = @platform.FileSystem.writeFile modelPath "fake-gguf-bytes"
+  let digest = @crypto.sha256FileHex modelPath |> catch | @crypto.CryptoError { kind = _, message = _ } -> ""
+  let keyMarker = @platform.pathJoin dir "captured-key.txt"
+  let spawnMarker = @platform.pathJoin dir "spawns.txt"
+  let envLeakMarker = @platform.pathJoin dir "env-leak.txt"
+  let stubPath = @platform.pathJoin dir "mock-llama.sh"
+  let script =
+    "#!/bin/sh\n"
+      ++ "echo x >> '" ++ spawnMarker ++ "'\n"
+      ++ "if [ -n \"$GLOSSSHIFT_SHOULD_NOT_LEAK\" ]; then echo leaked > '" ++ envLeakMarker ++ "'; fi\n"
+      ++ "key_file=''\n"
+      ++ "while [ $# -gt 0 ]; do\n"
+      ++ "  if [ \"$1\" = '--api-key-file' ]; then key_file=\"$2\"; shift 2; else shift; fi\n"
+      ++ "done\n"
+      ++ "cp \"$key_file\" '" ++ keyMarker ++ "'\n"
+      ++ "echo 'listening on http://127.0.0.1:" ++ @int.toString srv.port ++ "' >&2\n"
+      ++ "trap 'exit 0' TERM INT\n"
+      ++ "while :; do sleep 1; done\n"
+  let _ = @platform.FileSystem.writeFile stubPath script
+  let _ = @platform.FileSystem.chmod stubPath 493
+  let cfg = e2eMkCfg @models.Plamo ("file://" ++ modelPath) digest 1024 512
+  let minEnv = [("HOME", dir), ("TMPDIR", dir)]
+  let (_, out) =
+    @fiber.zip
+      (\() -> serveDynamicLlama srv stop keyMarker authFail reqCount)
+      (\() ->
+        let badSvcRes =
+          (
+            @inference.withTranslationServiceWith cfg "/nonexistent/llama-server" minEnv 2000 (@model.defaultDownloadConfig ()) (\svc ->
+              let _ = @inference.translateStream svc (@prompt.TranslationRequest { sourceLanguage = None, targetLanguage = "ja", text = "Hello" }) (@http_native.noCancelToken ()) (\_ -> ())
+              Ok ())
+          ) |> catch | @inference.TranslationError { code = _, message } -> Err message
+        let goodRes =
+          (
+            @inference.withTranslationServiceWith cfg stubPath minEnv 10000 (@model.defaultDownloadConfig ()) (\svc ->
+              let blankRes =
+                (
+                  let _ = @inference.translateStream svc (@prompt.TranslationRequest { sourceLanguage = None, targetLanguage = "ja", text = "   " }) (@http_native.noCancelToken ()) (\_ -> ())
+                  Ok ()
+                ) |> catch | @inference.TranslationError { code, message = _ } -> Err (transCodeLabel code)
+              let blankSpawned = @platform.FileSystem.exists spawnMarker
+              let acc1 = @queue.bounded 1
+              let _ = @queue.offer acc1 ""
+              let _ = @inference.translateStream svc (@prompt.TranslationRequest { sourceLanguage = None, targetLanguage = "ja", text = "Hello" }) (@http_native.noCancelToken ()) (\d ->
+                let p = @queue.take acc1
+                let _ = @queue.offer acc1 (p ++ d)
+                ())
+              let out1 = @queue.take acc1
+              let acc2 = @queue.bounded 1
+              let _ = @queue.offer acc2 ""
+              let _ = @inference.translateStream svc (@prompt.TranslationRequest { sourceLanguage = None, targetLanguage = "ja", text = "World" }) (@http_native.noCancelToken ()) (\d ->
+                let p = @queue.take acc2
+                let _ = @queue.offer acc2 (p ++ d)
+                ())
+              let out2 = @queue.take acc2
+              Ok (blankRes, blankSpawned, out1, out2))
+          ) |> catch | @inference.TranslationError { code = _, message } -> Err message
+        let _ = @ref.set stop 1
+        (badSvcRes, goodRes))
+  out
+
+test "withTranslationServiceWith spawns scripted llama-server lazily, reuses server, enforces env isolation, and stops cleanly" =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-llama-e2e-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let srvCfgBase = @http_native.defaultLoopbackServerConfig ()
+          let srvCfg = @http_native.LoopbackServerConfig {
+            bindAddr = "127.0.0.1",
+            port = 0,
+            workers = 1,
+            certPem = "",
+            keyPem = "",
+            enableH2 = false,
+            maxConcurrentStreams = srvCfgBase.maxConcurrentStreams,
+            maxResetStreamsPerWindow = srvCfgBase.maxResetStreamsPerWindow,
+            resetWindowMs = srvCfgBase.resetWindowMs,
+            maxContinuationFrames = srvCfgBase.maxContinuationFrames,
+            maxHeaderListSize = srvCfgBase.maxHeaderListSize,
+            maxHeaderCount = srvCfgBase.maxHeaderCount,
+            maxDynamicTableSize = srvCfgBase.maxDynamicTableSize,
+            maxDecodedHeaderBytes = srvCfgBase.maxDecodedHeaderBytes
+          }
+          let srv =
+            @http_native.startLoopbackServer srvCfg
+              |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> emptyLoopbackSrv ()
+          let stop = @ref.new 0
+          let authFail = @ref.new 0
+          let reqCount = @ref.new 0
+          let (badSvcRes, goodRes) = runScriptedTestBody dir srv stop authFail reqCount
+          let _ = @http_native.closeLoopbackServer srv
+          let _ =
+            match badSvcRes with
+              | Ok () -> @test.assertTrue false
+              | Err _ -> @test.assertTrue true
+          let _ =
+            match goodRes with
+              | Err m -> @test.assertEq m ""
+              | Ok tuple ->
+                let (blankRes, blankSpawned, out1, out2) = tuple
+                let _ = @test.assertEq blankRes (Err "InvalidRequest")
+                let _ = @test.assertEq blankSpawned false
+                let _ = @test.assertEq out1 "Konnichiwa"
+                @test.assertEq out2 "Konnichiwa"
+          let _ = @test.assertEq (@ref.get authFail) 0
+          let _ = @test.assertEq (@platform.FileSystem.exists (@platform.pathJoin dir "env-leak.txt")) false
+          let spawnText = @platform.FileSystem.readFile (@platform.pathJoin dir "spawns.txt")
+          let _ = @test.assertEq (@str.trim spawnText) "x"
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""

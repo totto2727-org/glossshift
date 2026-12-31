@@ -1,0 +1,5 @@
+is_main false
+import {
+  "std/array"
+  "std/str" as @std_str
+}

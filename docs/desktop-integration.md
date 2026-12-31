@@ -1,66 +1,55 @@
 # Desktop integration
 
-## Menu bar and application icons
+## Menu bar and application bundle
 
-GlossShift keeps a monochrome template icon in the macOS menu bar while it runs.
-Click it and choose **Quit GlossShift** to stop the application and release its global shortcuts.
-Closing the translation popup only hides it and keeps the menu bar icon and shortcuts available.
+GlossShift installs a monochrome template icon (`tray-icon.svg`) in the macOS menu bar via `TkyLiveAppKitController.installTray` with a lease-token guard.
+Clicking the tray reveals and focuses the popup; right-clicking opens the tray menu with **Quit GlossShift**.
+Closing the popup window hides it (`windowShouldClose` -> hide) while preserving popup state, tray icon, and global shortcuts.
 
-The packaged `GlossShift.app` includes its own application icon for Finder, the Dock, and application switchers.
-Both `just package-app` and the Nix package install the icon inside the application bundle.
-Running a bare development executable does not provide Finder with an application bundle icon.
-
-The status item is created on GPUI's main event-loop thread and retained until application shutdown, as required by [tray-icon's macOS integration contract](https://docs.rs/tray-icon/0.24.2/tray_icon/#platform-specific-notes).
+`GlossShift.app` bundles `GlossShift.icns`, `tray-icon.svg`, `runtime.json`, and `Info.plist` (`CFBundleIdentifier = com.totto2727.glossshift`, `CFBundleExecutable = GlossShift`, `LSMinimumSystemVersion = 14.0`).
+In Nix (`nix/swift-macos.nix`), the unwrapped native `Contents/MacOS/GlossShift` Mach-O executable stays directly inside the bundle, `Contents/Resources/runtime.json` carries the Nix store paths for `llamaServer` and `sslCertFile`, and the bundle is offline-signed directly with `rcodesign` so macOS TCC binds Accessibility trust to `com.totto2727.glossshift`.
+Interactive foreground launch calls `@platform.SystemPermissions.request @platform.Accessibility` once when Accessibility is not yet granted; `--background`, `--self-check`, and `--permission-check` remain non-prompting.
 
 ## Launch at login
 
-Automatic startup is opt-in and applies to the current user's next graphical login, not to system boot before a user signs in.
-Install the application in a stable location first, then run:
+Automatic startup manages `~/Library/LaunchAgents/com.totto2727.glossshift.plist` directly through `pkg/autostart` with zero `launchctl` subprocesses:
 
 ```bash
 glossshift autostart enable --app "$HOME/.nix-profile/Applications/GlossShift.app"
 glossshift autostart status
-```
-
-For a conventional installation, pass `/Applications/GlossShift.app` instead.
-The path must be absolute and point to a GlossShift application bundle.
-The supplied path is preserved rather than resolved into a version-specific Nix store path, so a stable profile link can follow upgrades.
-Do not register a temporary build directory or a version-specific `/nix/store` path unless you intend to keep that exact installation available.
-
-Disable future login startup with:
-
-```bash
 glossshift autostart disable
 ```
 
-Enabling writes `~/Library/LaunchAgents/com.totto2727.glossshift.plist` atomically with mode `0600`.
-The job uses `RunAtLoad` in an `Aqua` session to open the bundle with `--background` and does not use `KeepAlive`.
-Registration does not launch another app now, and disabling does not quit an app that is already running.
-Choose **Quit GlossShift** from the menu bar to stop the current app.
-Re-enable after moving the bundle or changing the configuration location.
+Enabling validates the `.app` bundle's `Info.plist` (`CFBundleIdentifier == com.totto2727.glossshift`, readable `CFBundleExecutable` with execute bits), rejects symlinks and group/world-writable `Library`/`LaunchAgents` directories, rejects duplicate keys in existing XML or `bplist00` plists via `std/plist`, and writes the plist atomically with mode `0600`.
+If `XDG_CONFIG_HOME` is set to an absolute path, it is saved in `EnvironmentVariables`; no credentials or other environment variables are copied.
 
-If `XDG_CONFIG_HOME` is set while enabling, its absolute path is saved in the job's environment so login startup selects the same configuration.
-Other environment variables, API keys, and credentials are not copied into the job.
-Without `XDG_CONFIG_HOME`, the normal `~/.config/glossshift` location is used.
-
-`status` reports the configured next-login job, not whether macOS has allowed it or whether an app is currently running.
-System Settings > General > Login Items and device-management policies can affect execution.
-Malformed jobs, unrelated files, or symlinks at GlossShift's job path are reported instead of overwritten or removed.
-Help and autostart commands do not load translation configuration, create credential files, register global shortcuts, or start the GUI.
-Failures produce a nonzero exit status.
-
-To start hidden without registering a login job:
+Start hidden without activating the popup:
 
 ```bash
 glossshift --background
 ```
 
-The menu bar and global shortcuts remain available, but the popup is neither shown nor focused at startup.
-A translation shortcut reveals it normally.
+## Non-GUI verification flags
 
-### macOS references
+- `glossshift --permission-check`: checks `@platform.SystemPermissions.check @platform.Accessibility` (provided by `@ui_desktop_macos.NativeMacosPermissions`), prints nonprompting permission JSON (`{"granted":...,"kind":"permission","schemaVersion":1}`), and exits `0`.
+- `glossshift --self-check`: checks `@ui_desktop_macos.checkOsMainThread ()` on OS thread 0 (`pthread_main_np() == 1`) plus `@platform.SystemPermissions.check @platform.Accessibility`, and exits `0`.
 
-- [Apple: Creating Launch Daemons and Agents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
-- [Apple: Manage login items and background tasks](https://support.apple.com/guide/deployment/manage-login-items-and-background-tasks-depdca572563/web)
+## Accessibility selection capture
 
-The implementation uses user LaunchAgents for compatibility with the application's macOS 12 minimum rather than the macOS 13-only `SMAppService` API.
+`cmd/glossshift/swift/GlossShiftSelection.swift` runs in-process inside `GlossShift.app` exclusively for focused-element selected-text capture (`gs02_axCaptureSelectionJson`); permission checks use `@ui_desktop_macos.NativeMacosPermissions`.
+
+- Nonprompting `AXIsProcessTrusted()` check and best-effort `0.5 s` messaging timeouts with `CFGetTypeID` / `unsafeDowncast` guards.
+- Primary pure-AX stage: resolves the frontmost application (`kAXFocusedApplicationAttribute` with `NSWorkspace.shared.frontmostApplication` fallback), enables lazy Accessibility trees when needed (`AXManualAccessibility`, or `AXEnhancedUserInterface` only when `AXManualAccessibility` is unsupported and no focused element is returned), extracts selected text across `kAXSelectedTextAttribute`, `kAXSelectedTextRangeAttribute` (`kAXStringForRangeParameterizedAttribute` / UTF-16 `kAXValueAttribute` slice), and `AXSelectedTextMarkerRange` (`AXStringForTextMarkerRange`), walks ancestors up to depth `8`, and searches the focused/main window via bounded BFS (`48` nodes, depth `6`) for `AXWebArea` and text controls.
+- Copy -> Clipboard fallback (runs **only** when the pure-AX stage returns `.unsupported`, never on `.found` or `.emptySupported`): snapshots all `NSPasteboard.general` items and types on the main thread, triggers `AXPress` on the frontmost app's enabled standard Copy menu item (`Cmd+C`, modifiers `0`) or posts a synthetic `Cmd+C` (`CGEventSource(stateID: .privateState)` to `.cgSessionEventTap`) if needed, polls `changeCount`, fails closed with `selection-unavailable` without reading stale clipboard contents when `changeCount` does not advance, and immediately restores the snapshot when `changeCount` matches the copy.
+- Rejects whitespace-only (`no-selection`) and `> 1_048_576` byte (`selection-too-large`) selections.
+- Exact public error codes (`permission-required`, `selection-unavailable`, `no-selection`, `selection-too-large`).
+- Zero raw OS error, clipboard-content, or selected-text leakage in error payloads.
+
+## UI panes, menu, and global hotkeys
+
+`cmd/glossshift/main.tky` drives `std/ui_desktop_macos` (`runAppKitMainLoop`, `postPanelSnapshot`, `postRevealWindow`, `postHideWindow`, `postStopMainLoop`, `resolveBundleResourcePath`) backed by `TkyLiveAppKitController`, `TkyHotkeyManager`, `TkyInteractivePanelView`, and `TkyMarkdownAttributedRenderer`:
+
+- Application menu: **Copy translation** (`Cmd+C`), **Copy source** (`Cmd+Shift+C`), **Close window** (`Cmd+W`), **Quit GlossShift** (`Cmd+Q`).
+- Side-by-side **Source** and **Translation** panes with **Plain text** `NSSwitch`, status line, and **Cancel** / **Hide** / **Quit** buttons.
+- Global hotkeys from `config.toml` are normalized in `pkg/desktop_domain` and `pkg/desktop_bridge`, registered via Carbon `TkyHotkeyManager`, capture selection before revealing the popup, and drive `pkg/desktop_controller`'s priority-mailbox actor (`cancellation > urgent > controls > events`).
+- Copy uses `std/clipboard` (`@clipboard.setText`) with the raw domain text regardless of Markdown/Plain display mode.

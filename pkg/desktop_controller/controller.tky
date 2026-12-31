@@ -1,0 +1,270 @@
+-- Actor controller with DesktopPorts capability, priority mailbox, fiber cancellation, RequestId isolation, and replay=1 snapshots.
+
+pub capability DesktopPorts {
+  initialStatus : Unit -> String,
+  sourceLanguage : Unit -> String,
+  capture : Unit -> Result String String,
+  translate : @desktop_domain.RequestId -> String -> String -> String -> Mailboxes -> Deferred Unit -> Result Bool String,
+  cancelHook : @desktop_domain.RequestId -> Result Unit String,
+  copy : String -> Result Unit String,
+  reveal : Unit -> Result Unit String,
+  hide : Unit -> Result Unit String,
+  quit : Unit -> Result Unit String
+}
+
+record ActiveRequest {
+  cancelSig : Deferred Unit,
+  doneSig : Deferred Unit
+}
+
+record ControllerState {
+  stateCell : Queue @desktop_domain.PopupState,
+  updates : @pubsub.PubSub @desktop_domain.PopupState,
+  mailboxes : Mailboxes,
+  activeCell : Queue (Option ActiveRequest),
+  nextSeq : Ref,
+  stopFlag : Ref,
+  actorDone : Deferred Unit
+}
+
+pub record PopupController {
+  internal : ControllerState
+}
+
+pub fn emitTranslationEvent : Mailboxes -> @desktop_domain.TranslationEvent -> Unit with { Async, Mut }
+pub fn emitTranslationEvent mb ev =
+  emit mb (@desktop_domain.MsgEvent ev)
+
+fn readCell : Queue a -> a with { Async, Mut }
+fn readCell cell =
+  let v = @queue.take cell
+  let _ = @queue.offer cell v
+  v
+
+fn swapCell : Queue a -> a -> a with { Async, Mut }
+fn swapCell cell next =
+  let prev = @queue.take cell
+  let _ = @queue.offer cell next
+  prev
+
+fn stopActive : ControllerState -> Unit with { Async, Mut }
+fn stopActive cs =
+  let prevOpt = swapCell cs.activeCell None
+  let _ =
+    match prevOpt with
+      | Some active ->
+        let _ = @deferred.succeed active.cancelSig ()
+        let _ = @deferred.await active.doneSig
+        ()
+      | None -> ()
+  clearEvents cs.mailboxes
+
+fn runTranslationWork :
+  Mailboxes -> @desktop_domain.RequestId -> String -> Option String -> Deferred Unit -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn runTranslationWork mb id targetLanguage presetText cancelSig =
+  let textRes =
+    match presetText with
+      | Some t -> Ok t
+      | None -> DesktopPorts.capture ()
+  match textRes with
+    | Err msg ->
+      emit mb (@desktop_domain.MsgEvent (@desktop_domain.Failed id msg))
+    | Ok text ->
+      let _ =
+        match presetText with
+          | Some _ -> ()
+          | None -> emit mb (@desktop_domain.MsgCaptured id text)
+      match DesktopPorts.translate id (DesktopPorts.sourceLanguage ()) targetLanguage text mb cancelSig with
+        | Err msg ->
+          emit mb (@desktop_domain.MsgEvent (@desktop_domain.Failed id msg))
+        | Ok true -> ()
+        | Ok false ->
+          emit mb (@desktop_domain.MsgEvent (@desktop_domain.Failed id "The translation stream ended before completion."))
+
+fn runTranslationTask :
+  Mailboxes -> @desktop_domain.RequestId -> String -> Option String -> Deferred Unit -> Deferred Unit -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn runTranslationTask mb id targetLanguage presetText cancelSig doneSig =
+  let _ =
+    @scope.ensuring
+      (\() ->
+        let _ =
+          @fiber.race
+            (\() -> @deferred.await cancelSig)
+            (\() -> runTranslationWork mb id targetLanguage presetText cancelSig)
+        ())
+      (\() ->
+        let _ =
+          match DesktopPorts.cancelHook id with
+            | Ok () -> ()
+            | Err msg -> notify mb (@desktop_domain.MsgEvent (@desktop_domain.Failed id msg))
+        let _ = @deferred.succeed doneSig ()
+        ())
+  ()
+
+fn startActive :
+  ControllerState -> @desktop_domain.RequestId -> String -> Option String -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn startActive cs id targetLanguage presetText =
+  let _ = stopActive cs
+  let cancelSig = @deferred.make ()
+  let doneSig = @deferred.make ()
+  let _ = swapCell cs.activeCell (Some (ActiveRequest { cancelSig = cancelSig, doneSig = doneSig }))
+  let _ = @fiber.fork (\() -> runTranslationTask cs.mailboxes id targetLanguage presetText cancelSig doneSig)
+  ()
+
+fn applyDirective : ControllerState -> @desktop_domain.Directive -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn applyDirective cs dir =
+  match dir with
+    | @desktop_domain.DirStart id targetLanguage ->
+      startActive cs id targetLanguage None
+    | @desktop_domain.DirStartCaptured id targetLanguage text ->
+      startActive cs id targetLanguage (Some text)
+    | @desktop_domain.DirStop ->
+      stopActive cs
+    | @desktop_domain.DirCopy text ->
+      match DesktopPorts.copy text with
+        | Ok () -> send cs.mailboxes @desktop_domain.MsgCopied
+        | Err msg -> notify cs.mailboxes (@desktop_domain.MsgActionFailed msg)
+    | @desktop_domain.DirReveal ->
+      match DesktopPorts.reveal () with
+        | Ok () -> ()
+        | Err msg -> notify cs.mailboxes (@desktop_domain.MsgRevealFailed msg)
+    | @desktop_domain.DirHide ->
+      match DesktopPorts.hide () with
+        | Ok () -> ()
+        | Err msg -> notify cs.mailboxes (@desktop_domain.MsgActionFailed msg)
+    | @desktop_domain.DirQuit ->
+      match DesktopPorts.quit () with
+        | Ok () -> ()
+        | Err msg -> notify cs.mailboxes (@desktop_domain.MsgActionFailed msg)
+
+fn applyDirectivesLoop : ControllerState -> Array @desktop_domain.Directive -> Int -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn applyDirectivesLoop cs dirs i =
+  match @array.get dirs i with
+    | None -> ()
+    | Some dir ->
+      let _ = applyDirective cs dir
+      applyDirectivesLoop cs dirs (i + 1)
+
+fn actorLoop : ControllerState -> Unit with { DesktopPorts, Async, Clock, Mut }
+fn actorLoop cs =
+  if @ref.get cs.stopFlag != 0 && isClosed cs.mailboxes then ()
+  else
+    match poll cs.mailboxes with
+      | Some msg ->
+        let prev = readCell cs.stateCell
+        let tr = @desktop_domain.transition prev msg
+        let _ =
+          if tr.state != prev then
+            let _ = swapCell cs.stateCell tr.state
+            let _ = @pubsub.publish cs.updates tr.state
+            ()
+          else ()
+        let _ = applyDirectivesLoop cs tr.directives 0
+        actorLoop cs
+      | None ->
+        if @ref.get cs.stopFlag != 0 then ()
+        else
+          match awaitMessage cs.mailboxes with
+            | None -> ()
+            | Some _ -> actorLoop cs
+
+fn nextRequestId : ControllerState -> @desktop_domain.RequestId with { Mut }
+fn nextRequestId cs =
+  let n = @ref.inc cs.nextSeq
+  match @desktop_domain.makeRequestId ("request-" ++ @int.toString n) with
+    | Some id -> id
+    | None -> @desktop_domain.formatDesktopRequestId 0 n
+
+pub fn snapshot : PopupController -> @desktop_domain.PopupState with { Async, Mut }
+pub fn snapshot ctrl =
+  readCell ctrl.internal.stateCell
+
+pub fn updates : PopupController -> @pubsub.PubSub @desktop_domain.PopupState
+pub fn updates ctrl =
+  ctrl.internal.updates
+
+pub fn request : PopupController -> String -> Unit with { Async, Mut }
+pub fn request ctrl targetLanguage =
+  let id = nextRequestId ctrl.internal
+  send ctrl.internal.mailboxes (@desktop_domain.MsgRequest id targetLanguage)
+
+pub fn submit : PopupController -> String -> String -> Unit with { Async, Mut }
+pub fn submit ctrl text targetLanguage =
+  let target = @str.trim targetLanguage
+  if @str.len (@str.trim text) == 0 || @str.len target == 0 then
+    send ctrl.internal.mailboxes (@desktop_domain.MsgActionFailed "Enter source text and a target language before translating.")
+  else
+    let id = nextRequestId ctrl.internal
+    send ctrl.internal.mailboxes (@desktop_domain.MsgRequestCaptured id target text)
+
+pub fn captureFailed : PopupController -> String -> Unit with { Async, Mut }
+pub fn captureFailed ctrl message =
+  send ctrl.internal.mailboxes (@desktop_domain.MsgActionFailed message)
+
+pub fn cancel : PopupController -> Unit with { Async, Mut }
+pub fn cancel ctrl =
+  requestCancel ctrl.internal.mailboxes
+
+pub fn copy : PopupController -> @desktop_domain.Pane -> Unit with { Async, Mut }
+pub fn copy ctrl pane =
+  send ctrl.internal.mailboxes (@desktop_domain.MsgCopy pane)
+
+pub fn setMode : PopupController -> @desktop_domain.DisplayMode -> Unit with { Async, Mut }
+pub fn setMode ctrl mode =
+  send ctrl.internal.mailboxes (@desktop_domain.MsgSetMode mode)
+
+pub fn hide : PopupController -> Unit with { Async, Mut }
+pub fn hide ctrl =
+  send ctrl.internal.mailboxes @desktop_domain.MsgHide
+
+pub fn quit : PopupController -> Unit with { Async, Mut }
+pub fn quit ctrl =
+  send ctrl.internal.mailboxes @desktop_domain.MsgQuit
+
+pub fn startController : Option String -> PopupController with { DesktopPorts, Async, Clock, Mut }
+pub fn startController guidanceOpt =
+  let guidance =
+    match guidanceOpt with
+      | Some g -> g
+      | None -> @desktop_domain.defaultGuidance ()
+  let initial = @desktop_domain.initialState (DesktopPorts.initialStatus ()) guidance
+  let stateCell = @queue.bounded 1
+  let _ = @queue.offer stateCell initial
+  let upd = @pubsub.slidingWithReplay 1 1
+  let _ = @pubsub.publish upd initial
+  let activeCell = @queue.bounded 1
+  let _ = @queue.offer activeCell None
+  let actorDone = @deferred.make ()
+  let cs = ControllerState {
+    stateCell = stateCell,
+    updates = upd,
+    mailboxes = makeMailboxes (),
+    activeCell = activeCell,
+    nextSeq = @ref.new 0,
+    stopFlag = @ref.new 0,
+    actorDone = actorDone
+  }
+  let _ = @fiber.fork (\() ->
+    @scope.ensuring
+      (\() -> actorLoop cs)
+      (\() ->
+        let _ = @deferred.succeed actorDone ()
+        ()))
+  PopupController { internal = cs }
+
+pub fn stopController : PopupController -> Unit with { Async, Mut }
+pub fn stopController ctrl =
+  let cs = ctrl.internal
+  let _ = @ref.set cs.stopFlag 1
+  let _ = stopActive cs
+  let _ = shutdown cs.mailboxes
+  let _ = @pubsub.shutdown cs.updates
+  @deferred.await cs.actorDone
+
+pub fn withController :
+  Option String -> (PopupController -> a with { DesktopPorts, Async, Clock, Mut }) -> a with { DesktopPorts, Async, Clock, Mut }
+pub fn withController guidanceOpt use =
+  let ctrl = startController guidanceOpt
+  @scope.ensuring
+    (\() -> use ctrl)
+    (\() -> stopController ctrl)

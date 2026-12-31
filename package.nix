@@ -1,33 +1,27 @@
 {
   lib,
-  mainProgram ? "glossshift",
-  rustPlatform,
+  stdenvNoCC,
+  glossshift-app,
+  gshift,
 }:
 
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "glossshift";
   version = "0.2.0";
-
-  src = lib.cleanSource ./.;
-  cargoLock = {
-    lockFile = ./Cargo.lock;
-    outputHashes."llm-profiles-0.1.0" = "1rarzkrppbka3k2ardmd64x61k36xhaggcxcnxhischbchaivxpx";
-  };
-
-  postInstall = ''
-    test -x "$out/bin/glossshift"
-    test -x "$out/bin/gshift"
-    app="$out/Applications/GlossShift.app/Contents"
-    mkdir -p "$app/MacOS" "$app/Resources"
-    cp packaging/Info.plist "$app/Info.plist"
-    cp packaging/GlossShift.icns "$app/Resources/GlossShift.icns"
-    ln -s "$out/bin/glossshift" "$app/MacOS/glossshift"
+  dontUnpack = true;
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/Applications" "$out/bin"
+    ln -s '${glossshift-app}/Applications/GlossShift.app' "$out/Applications/GlossShift.app"
+    ln -s "$out/Applications/GlossShift.app/Contents/MacOS/GlossShift" "$out/bin/glossshift"
+    ln -s '${gshift}/bin/gshift' "$out/bin/gshift"
+    runHook postInstall
   '';
-
+  dontFixup = true;
   meta = {
-    description = "A macOS GPUI popup and CLI for streaming translations through Rig";
+    description = "Native macOS streaming translation popup and pure-native Markdown CLI";
     license = lib.licenses.mit;
-    inherit mainProgram;
-    platforms = lib.platforms.darwin;
+    mainProgram = "glossshift";
+    platforms = [ "aarch64-darwin" ];
   };
 }

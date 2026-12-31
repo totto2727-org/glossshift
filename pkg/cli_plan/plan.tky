@@ -1,0 +1,66 @@
+-- Language normalization, sibling Markdown target placement, and batch planning.
+
+pub(all) record PlannedFile {
+  input : String,
+  output : Option String
+}
+
+fn isValidCliLang : String -> Bool
+fn isValidCliLang s =
+  match @regex.compile "^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$" with
+    | Err _ -> false
+    | Ok re -> @regex.isMatch re s
+
+pub fn normalizeLanguage : String -> Result String String
+pub fn normalizeLanguage raw =
+  let trimmed = @std_str.trimUnicode raw
+  if isValidCliLang trimmed then Ok (@std_str.toLowerAscii trimmed)
+  else Err "target language must be a non-empty language code"
+
+fn findLastSlash : String -> Int -> Int
+fn findLastSlash s i =
+  if i < 0 then (-1)
+  else if @str.byteAtOr s i (-1) == 47 then i
+  else findLastSlash s (i - 1)
+
+fn stripKnownLangSuffix : String -> String
+fn stripKnownLangSuffix stem =
+  if @str.endsWith stem ".ja" || @str.endsWith stem ".en" then
+    @str.sliceClamped stem 0 (@str.len stem - 3)
+  else
+    stem
+
+pub fn targetPath : String -> String -> Result String String
+pub fn targetPath input language =
+  match normalizeLanguage language with
+    | Err msg -> Err msg
+    | Ok normalized ->
+      let slash = findLastSlash input (@str.len input - 1)
+      let nameStart = slash + 1
+      let dirPrefix = @str.sliceClamped input 0 nameStart
+      let name = @str.sliceClamped input nameStart (@str.len input)
+      let ext = if @str.endsWith name ".mbt.md" then ".mbt.md" else ".md"
+      if not (@str.endsWith name ext) then
+        Err ("input file '" ++ input ++ "' is not Markdown")
+      else
+        let rawStem = @str.sliceClamped name 0 (@str.len name - @str.len ext)
+        let stem = stripKnownLangSuffix rawStem
+        Ok (dirPrefix ++ stem ++ "." ++ normalized ++ ext)
+
+fn planSiblingFiles : Array String -> String -> Int -> Array PlannedFile -> Result (Array PlannedFile) String
+fn planSiblingFiles files language i acc =
+  match @array.get files i with
+    | None -> Ok acc
+    | Some input ->
+      match targetPath input language with
+        | Err msg -> Err msg
+        | Ok dest ->
+          planSiblingFiles files language (i + 1) (@array.push acc (PlannedFile { input = input, output = Some dest }))
+
+pub fn planBatch : BatchOptions -> Result (Array PlannedFile) String
+pub fn planBatch options =
+  match options.output with
+    | Stdout _ ->
+      Ok (@array.map (\input -> PlannedFile { input = input, output = None }) options.files)
+    | SiblingFiles _ ->
+      planSiblingFiles options.files options.language 0 []

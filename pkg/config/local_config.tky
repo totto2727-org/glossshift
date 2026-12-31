@@ -1,0 +1,269 @@
+-- Pure local.json configuration parsing, env resolution, and validation.
+
+pub(all) type ConfigErrorCode =
+  | InvalidConfig
+
+pub error ConfigError {
+  code : ConfigErrorCode,
+  message : String
+}
+
+pub(all) record LocalConfig {
+  sourceLanguage : String,
+  model : @models.ModelSource,
+  cacheDirectory : String,
+  contextSize : Int,
+  maxTokens : Int
+}
+
+pub(all) type ModelSelection =
+  | SelectPreset String
+  | SelectCustom @models.ModelSource
+
+pub(all) record LocalConfigFile {
+  cacheDirectory : Option String,
+  contextSize : Option Int,
+  maxTokens : Option Int,
+  model : Option ModelSelection,
+  sourceLanguage : Option String
+}
+
+pub(all) record EnvOverrides {
+  explicitConfig : Option String,
+  selectedModel : Option String,
+  home : Option String,
+  xdgCacheHome : Option String,
+  xdgConfigHome : Option String
+}
+
+pub fn emptyFile : Unit -> LocalConfigFile
+pub fn emptyFile () =
+  LocalConfigFile {
+    cacheDirectory = None,
+    contextSize = None,
+    maxTokens = None,
+    model = None,
+    sourceLanguage = None
+  }
+
+fn invalid : String -> Result a ConfigError
+fn invalid msg =
+  Err (ConfigError { code = InvalidConfig, message = msg })
+
+fn invalidDefault : Unit -> ConfigError
+fn invalidDefault () =
+  ConfigError { code = InvalidConfig, message = "The local translation configuration is invalid." }
+
+fn isHexByte : Int -> Bool
+fn isHexByte b =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+fn allHexLoop : String -> Int -> Int -> Bool
+fn allHexLoop s i n =
+  if i >= n then true
+  else if isHexByte (@str.byteAtOr s i (-1)) then allHexLoop s (i + 1) n
+  else false
+
+fn isSha256Hex : String -> Bool
+fn isSha256Hex s =
+  let n = @str.len s
+  n == 64 && allHexLoop s 0 n
+
+fn validateOptionalLanguages : Option (Array String) -> Bool
+fn validateOptionalLanguages opt =
+  match opt with
+    | None -> true
+    | Some langs ->
+      match @regex.compile "^[a-z]{2,3}(?:-[a-z]{4})?$" with
+        | Err _ -> false
+        | Ok re -> @array.fold (\ok s -> ok && @regex.isMatch re s) true langs
+
+fn isValidModelUri : String -> Bool
+fn isValidModelUri raw =
+  match @url.parse raw with
+    | Err _ -> false
+    | Ok u ->
+      let schemeOk =
+        if u.scheme == "https" then @str.len u.host > 0
+        else u.scheme == "file"
+      let noCreds =
+        match u.userinfo with
+          | None -> true
+          | Some info -> @str.len info == 0
+      schemeOk && noCreds
+
+pub fn validateLocalConfig : LocalConfig -> Result LocalConfig ConfigError
+pub fn validateLocalConfig cfg =
+  let shaLower = @std_str.toLowerAscii cfg.model.sha256
+  let presetOpt = @models.findBySha256 shaLower
+  let withinPreset =
+    match presetOpt with
+      | None -> true
+      | Some preset -> cfg.contextSize <= preset.contextLimit
+  if not (isValidModelUri cfg.model.uri) then
+    Err (invalidDefault ())
+  else if not (isSha256Hex cfg.model.sha256) then
+    Err (invalidDefault ())
+  else if not (@platform.pathIsAbsolute cfg.cacheDirectory) then
+    Err (invalidDefault ())
+  else if cfg.contextSize < 256 || not withinPreset then
+    Err (invalidDefault ())
+  else if cfg.maxTokens < 1 || cfg.maxTokens > cfg.contextSize then
+    Err (invalidDefault ())
+  else if not (validateOptionalLanguages cfg.model.supportedLanguages) then
+    Err (invalidDefault ())
+  else
+    Ok (LocalConfig {
+      sourceLanguage = cfg.sourceLanguage,
+      model = @models.ModelSource {
+        prompt = cfg.model.prompt,
+        sha256 = shaLower,
+        supportedLanguages = cfg.model.supportedLanguages,
+        uri = cfg.model.uri
+      },
+      cacheDirectory = cfg.cacheDirectory,
+      contextSize = cfg.contextSize,
+      maxTokens = cfg.maxTokens
+    })
+
+pub fn resolveConfigPath : EnvOverrides -> Option String
+pub fn resolveConfigPath env =
+  match env.explicitConfig with
+    | Some explicit -> Some explicit
+    | None ->
+      let root =
+        match env.xdgConfigHome with
+          | Some xdg -> Some xdg
+          | None ->
+            match env.home with
+              | Some home -> Some (@platform.pathJoin home ".config")
+              | None -> None
+      match root with
+        | Some r -> Some (@platform.pathJoin (@platform.pathJoin r "glossshift") "local.json")
+        | None -> None
+
+pub fn resolveCacheDir : EnvOverrides -> Option String -> Result String ConfigError
+pub fn resolveCacheDir env configured =
+  match configured with
+    | Some dir -> Ok dir
+    | None ->
+      let cacheRoot =
+        match env.xdgCacheHome with
+          | Some xdg -> Some xdg
+          | None ->
+            match env.home with
+              | Some home -> Some (@platform.pathJoin home ".cache")
+              | None -> None
+      match cacheRoot with
+        | Some root -> Ok (@platform.pathJoin (@platform.pathJoin root "glossshift") "models")
+        | None -> Err (invalidDefault ())
+
+fn decodeOptionalStringField : Map String @json.JsonValue -> String -> Result (Option String) ConfigError
+fn decodeOptionalStringField obj key =
+  match @map.getOpt obj key with
+    | None -> Ok None
+    | Some (@json.JString s) -> Ok (Some s)
+    | Some _ -> Err (invalidDefault ())
+
+fn decodeOptionalIntField : Map String @json.JsonValue -> String -> Result (Option Int) ConfigError
+fn decodeOptionalIntField obj key =
+  match @map.getOpt obj key with
+    | None -> Ok None
+    | Some (@json.JInt n) -> Ok (Some n)
+    | Some _ -> Err (invalidDefault ())
+
+fn decodeModelSourceValue : @json.JsonValue -> Result @models.ModelSource ConfigError
+fn decodeModelSourceValue val =
+  (
+    let src = @models.ModelSource.schema.decodeJson val
+    Ok src
+  ) |> catch
+    | @schema.DecodeError { path = _, message = _ } -> Err (invalidDefault ())
+
+fn decodeOptionalModelField : Map String @json.JsonValue -> Result (Option ModelSelection) ConfigError
+fn decodeOptionalModelField obj =
+  match @map.getOpt obj "model" with
+    | None -> Ok None
+    | Some (@json.JString id) ->
+      match @models.findById id with
+        | Some _ -> Ok (Some (SelectPreset id))
+        | None -> Err (invalidDefault ())
+    | Some (@json.JObject m) ->
+      match decodeModelSourceValue (@json.JObject m) with
+        | Ok src -> Ok (Some (SelectCustom src))
+        | Err e -> Err e
+    | Some _ -> Err (invalidDefault ())
+
+pub fn parseLocalConfigJson : String -> Result LocalConfigFile ConfigError
+pub fn parseLocalConfigJson raw =
+  match @json.parse raw with
+    | Ok (@json.JObject obj) ->
+      match (
+        decodeOptionalStringField obj "cacheDirectory",
+        decodeOptionalIntField obj "contextSize",
+        decodeOptionalIntField obj "maxTokens",
+        decodeOptionalModelField obj,
+        decodeOptionalStringField obj "sourceLanguage"
+      ) with
+        | (Ok cacheDir, Ok ctxSize, Ok maxTok, Ok modelSel, Ok srcLang) ->
+          Ok (LocalConfigFile {
+            cacheDirectory = cacheDir,
+            contextSize = ctxSize,
+            maxTokens = maxTok,
+            model = modelSel,
+            sourceLanguage = srcLang
+          })
+        | _ -> Err (invalidDefault ())
+    | _ -> Err (invalidDefault ())
+
+fn resolveSelection : LocalConfigFile -> Option String -> Result @models.ModelSource ConfigError
+fn resolveSelection file selectedModel =
+  match selectedModel with
+    | Some id ->
+      match @models.findById id with
+        | Some preset -> Ok preset.model
+        | None -> Err (invalidDefault ())
+    | None ->
+      match file.model with
+        | None -> Ok (@models.defaultModel ())
+        | Some (SelectPreset id) ->
+          match @models.findById id with
+            | Some preset -> Ok preset.model
+            | None -> Err (invalidDefault ())
+        | Some (SelectCustom src) -> Ok src
+
+pub fn resolveLocalConfig : LocalConfigFile -> EnvOverrides -> Result LocalConfig ConfigError
+pub fn resolveLocalConfig file env =
+  match resolveCacheDir env file.cacheDirectory with
+    | Err e -> Err e
+    | Ok cacheDir ->
+      match resolveSelection file env.selectedModel with
+        | Err e -> Err e
+        | Ok model ->
+          let presetOpt = @models.findBySha256 model.sha256
+          let ctxRes =
+            match file.contextSize with
+              | Some n -> Ok n
+              | None ->
+                match presetOpt with
+                  | Some preset -> Ok preset.contextSize
+                  | None ->
+                    invalid "Set contextSize in local.json to the custom GGUF model context limit. Unknown model artifacts have no default context size."
+          match ctxRes with
+            | Err e -> Err e
+            | Ok contextSize ->
+              let maxTokens =
+                match file.maxTokens with
+                  | Some n -> n
+                  | None -> contextSize
+              let sourceLanguage =
+                match file.sourceLanguage with
+                  | Some s -> s
+                  | None -> "auto"
+              validateLocalConfig (LocalConfig {
+                sourceLanguage = sourceLanguage,
+                model = model,
+                cacheDirectory = cacheDir,
+                contextSize = contextSize,
+                maxTokens = maxTokens
+              })

@@ -1,0 +1,233 @@
+-- Local GGUF model verification, offline cache, and resumable HTTPS download.
+
+pub(all) type ModelErrorCode =
+  | ModelUnavailable
+  | IntegrityMismatch
+
+pub error ModelError {
+  code : ModelErrorCode,
+  message : String
+}
+
+fn modelUnavailable : Unit -> ModelError
+fn modelUnavailable () =
+  ModelError {
+    code = ModelUnavailable,
+    message = "The local GGUF model could not be downloaded or loaded. Check the model configuration and available memory."
+  }
+
+fn integrityMismatch : Unit -> ModelError
+fn integrityMismatch () =
+  ModelError {
+    code = IntegrityMismatch,
+    message = "The local model failed SHA-256 verification. Remove the damaged cached model or correct the configured digest."
+  }
+
+pub fn verifyModel : String -> String -> Unit ! [ModelError] with { Fs, Ffi }
+pub fn verifyModel modelPath expectedSha256 =
+  let actual =
+    @crypto.sha256FileHex modelPath
+      |> catch | @crypto.CryptoError { kind = _, message = _ } -> raise (modelUnavailable ())
+  if @std_str.toLowerAscii actual == @std_str.toLowerAscii expectedSha256 then ()
+  else raise (integrityMismatch ())
+
+pub fn defaultDownloadConfig : Unit -> @http_native.DownloadConfig
+pub fn defaultDownloadConfig () =
+  let base = @http_native.defaultDownloadConfig ()
+  @http_native.DownloadConfig {
+    connectTimeoutMs = 30000,
+    idleTimeoutMs = 60000,
+    redirectPolicy = @http_native.RedirectFollow,
+    maxRedirects = 5,
+    maxBytes = 0,
+    httpsOnly = true,
+    acceptEncodingIdentity = true,
+    allowHttp2 = base.allowHttp2,
+    caCertPem = base.caCertPem,
+    sslCertFile = base.sslCertFile,
+    sslCertDir = base.sslCertDir,
+    httpProxy = base.httpProxy,
+    httpsProxy = base.httpsProxy,
+    noProxy = base.noProxy,
+    ignoreEnvProxy = base.ignoreEnvProxy,
+    poolKey = base.poolKey,
+    crlPems = base.crlPems,
+    crlOnlyEndEntity = base.crlOnlyEndEntity
+  }
+
+pub fn downloadConfigWithSslCertFile : Option String -> @http_native.DownloadConfig
+pub fn downloadConfigWithSslCertFile sslCertFileOpt =
+  let base = defaultDownloadConfig ()
+  let sslCertFile =
+    match sslCertFileOpt with
+      | Some path -> if @str.len path > 0 then path else base.sslCertFile
+      | None -> base.sslCertFile
+  @http_native.DownloadConfig {
+    connectTimeoutMs = base.connectTimeoutMs,
+    idleTimeoutMs = base.idleTimeoutMs,
+    redirectPolicy = base.redirectPolicy,
+    maxRedirects = base.maxRedirects,
+    maxBytes = base.maxBytes,
+    httpsOnly = base.httpsOnly,
+    acceptEncodingIdentity = base.acceptEncodingIdentity,
+    allowHttp2 = base.allowHttp2,
+    caCertPem = base.caCertPem,
+    sslCertFile = sslCertFile,
+    sslCertDir = base.sslCertDir,
+    httpProxy = base.httpProxy,
+    httpsProxy = base.httpsProxy,
+    noProxy = base.noProxy,
+    ignoreEnvProxy = base.ignoreEnvProxy,
+    poolKey = base.poolKey,
+    crlPems = base.crlPems,
+    crlOnlyEndEntity = base.crlOnlyEndEntity
+  }
+
+fn optionalLstat : String -> Option @platform.FileStat ! [ModelError] with { @platform.FileSystem }
+fn optionalLstat path =
+  (
+    Some (@platform.FileSystem.lstat path)
+  ) |> catch
+    | @platform.PlatformError { kind, message = _ } ->
+      match kind with
+        | @platform.NotFound -> None
+        | _ -> raise (modelUnavailable ())
+
+fn tryRemoveIgnore : String -> Unit with { @platform.FileSystem }
+fn tryRemoveIgnore path =
+  @platform.FileSystem.remove path
+    |> catch | @platform.PlatformError { kind = _, message = _ } -> ()
+
+fn tryRenameIgnore : String -> String -> Unit with { @platform.FileSystem }
+fn tryRenameIgnore src dst =
+  @platform.FileSystem.rename src dst
+    |> catch | @platform.PlatformError { kind = _, message = _ } -> ()
+
+fn rememberPartial : String -> String -> String -> Unit with { @platform.FileSystem }
+fn rememberPartial partial resume target =
+  if not (@platform.FileSystem.exists partial) || @platform.FileSystem.exists target then ()
+  else tryRenameIgnore partial resume
+
+fn claimPartial : String -> String -> Bool ! [ModelError] with { @platform.FileSystem }
+fn claimPartial partial resume =
+  let _ =
+    match optionalLstat resume with
+      | Some _ -> tryRenameIgnore resume partial
+      | None -> ()
+  match optionalLstat partial with
+    | None -> false
+    | Some st ->
+      match st.kind with
+        | @platform.RegularFile -> true
+        | _ ->
+          let _ = tryRemoveIgnore partial
+          raise (modelUnavailable ())
+
+fn verifyOrFalse : String -> String -> Bool with { Fs, Ffi }
+fn verifyOrFalse path sha256 =
+  (
+    let _ = verifyModel path sha256
+    true
+  ) |> catch | ModelError { code = _, message = _ } -> false
+
+fn transferAndPublish :
+  @config.LocalConfig -> @http_native.DownloadConfig -> @http_native.CancelToken -> String -> String -> Unit ! [ModelError] with { @platform.FileSystem, Fs, Ffi }
+fn transferAndPublish cfg dlCfg token partial target =
+  let resume = target ++ ".part"
+  let existed = claimPartial partial resume
+  let _ =
+    @scope.ensuring
+      (\() ->
+        let outcomeRes =
+          (
+            let res = @http_native.downloadResumeWithCancel dlCfg token cfg.model.uri partial
+            Ok res.outcome
+          ) |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> Err ()
+        let _ =
+          match outcomeRes with
+            | Ok @http_native.Downloaded -> ()
+            | Ok @http_native.Resumed -> ()
+            | Ok @http_native.Restarted -> ()
+            | Ok @http_native.RangeNotSatisfiable ->
+              if existed && verifyOrFalse partial cfg.model.sha256 then ()
+              else
+                let _ = tryRemoveIgnore partial
+                let _ =
+                  @http_native.downloadToFileWithCancel dlCfg token cfg.model.uri partial
+                    |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> raise (modelUnavailable ())
+                ()
+            | Err () ->
+              if existed && verifyOrFalse partial cfg.model.sha256 then ()
+              else raise (modelUnavailable ())
+        let _ =
+          verifyModel partial cfg.model.sha256
+            |> catch
+              | ModelError { code, message } ->
+                let _ =
+                  match code with
+                    | IntegrityMismatch -> tryRemoveIgnore partial
+                    | ModelUnavailable -> ()
+                raise (ModelError { code = code, message = message })
+        let _ =
+          @platform.FileSystem.rename partial target
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> raise (modelUnavailable ())
+        ())
+      (\() -> rememberPartial partial resume target)
+  ()
+
+fn downloadModel :
+  @config.LocalConfig -> @http_native.DownloadConfig -> @http_native.CancelToken -> String -> Unit ! [ModelError] with { @platform.FileSystem, Fs, Ffi, Async, Clock, Mut }
+fn downloadModel cfg dlCfg token target =
+  @scope.acquireRelease
+    (\() ->
+      @platform.FileSystem.makeTempDir cfg.cacheDirectory ".download-"
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> raise (modelUnavailable ()))
+    (\tmpDir -> tryRemoveIgnore tmpDir)
+    (\tmpDir ->
+      transferAndPublish cfg dlCfg token (@platform.pathJoin tmpDir "model.part") target)
+
+fn verifiedCachedModel :
+  @config.LocalConfig -> @http_native.DownloadConfig -> @http_native.CancelToken -> (String -> Unit with { Io }) -> String ! [ModelError] with { @platform.FileSystem, Fs, Ffi, Io, Async, Clock, Mut }
+fn verifiedCachedModel cfg dlCfg token onNotice =
+  let _ =
+    @platform.FileSystem.mkdirAll cfg.cacheDirectory
+      |> catch | @platform.PlatformError { kind = _, message = _ } -> raise (modelUnavailable ())
+  let shaLower = @std_str.toLowerAscii cfg.model.sha256
+  let target = @platform.pathJoin cfg.cacheDirectory (shaLower ++ ".gguf")
+  let _ =
+    if not (@platform.FileSystem.exists target) then
+      let _ =
+        if shaLower == (@models.defaultModel ()).sha256 then
+          onNotice (@models.notice ())
+        else ()
+      downloadModel cfg dlCfg token target
+    else ()
+  let _ = verifyModel target cfg.model.sha256
+  target
+
+pub fn resolveModelWith :
+  @config.LocalConfig ->
+  @http_native.DownloadConfig ->
+  @http_native.CancelToken ->
+  (String -> Unit with { Io }) ->
+  String ! [ModelError] with { @platform.FileSystem, Fs, Ffi, Io, Async, Clock, Mut }
+pub fn resolveModelWith cfg dlCfg token onNotice =
+  match @url.parse cfg.model.uri with
+    | Err _ -> raise (modelUnavailable ())
+    | Ok u ->
+      if u.scheme == "file" then
+        match @url.fromFileUrl u with
+          | Err _ -> raise (modelUnavailable ())
+          | Ok localPath ->
+            let _ = verifyModel localPath cfg.model.sha256
+            localPath
+      else if u.scheme == "https" then
+        verifiedCachedModel cfg dlCfg token onNotice
+      else
+        raise (modelUnavailable ())
+
+pub fn resolveModel :
+  @config.LocalConfig ->
+  String ! [ModelError] with { @platform.FileSystem, Fs, Ffi, Io, Async, Clock, Mut }
+pub fn resolveModel cfg =
+  resolveModelWith cfg (defaultDownloadConfig ()) (@http_native.noCancelToken ()) (\msg -> @io.eprintln msg)

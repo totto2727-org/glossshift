@@ -1,0 +1,70 @@
+-- Shortcut spelling normalization and duplicate detection.
+
+fn normalizeModifier : String -> String
+fn normalizeModifier part =
+  match part with
+    | "cmdorctrl" -> "cmd"
+    | "command" -> "cmd"
+    | "commandorcontrol" -> "cmd"
+    | "meta" -> "cmd"
+    | "mod" -> "cmd"
+    | "super" -> "cmd"
+    | "win" -> "cmd"
+    | "control" -> "ctrl"
+    | "option" -> "alt"
+    | _ -> part
+
+fn normalizeKey : String -> String
+fn normalizeKey key =
+  match key with
+    | "backquote" -> "`"
+    | "backslash" -> "\\"
+    | "bracketleft" -> "["
+    | "bracketright" -> "]"
+    | "comma" -> ","
+    | "equal" -> "="
+    | "minus" -> "-"
+    | "period" -> "."
+    | "quote" -> "'"
+    | "semicolon" -> ";"
+    | "slash" -> "/"
+    | _ ->
+      let n = @str.len key
+      if n == 4 && @str.startsWith key "key" then
+        let ch = @str.byteAtOr key 3 (-1)
+        if ch >= 97 && ch <= 122 then @str.fromByte ch else key
+      else if n == 6 && @str.startsWith key "digit" then
+        let ch = @str.byteAtOr key 5 (-1)
+        if ch >= 48 && ch <= 57 then @str.fromByte ch else key
+      else
+        key
+
+pub fn normalizeShortcut : String -> String
+pub fn normalizeShortcut configured =
+  let parts = @array.map (\p -> @str.trim p) (@str.split (@std_str.toLowerAscii configured) "+")
+  let count = @array.len parts
+  match @array.get parts (count - 1) with
+    | None -> ""
+    | Some rawKey ->
+      let key = normalizeKey rawKey
+      let mods = @array.map normalizeModifier (@array.sliceClamped parts 0 (count - 1))
+      let all = @array.push (@array.sort mods) key
+      @array.fold (\acc part -> if @str.len acc == 0 then part else acc ++ "+" ++ part) "" all
+
+fn validateLoop : Array String -> Int -> Set String -> Array String -> Result (Array String) String
+fn validateLoop shortcuts i seen acc =
+  match @array.get shortcuts i with
+    | None -> Ok acc
+    | Some raw ->
+      if @str.len (@str.trim raw) == 0 then
+        Err "A translation shortcut could not be registered. Check config.toml and other applications."
+      else
+        let key = normalizeShortcut raw
+        if @str.len key == 0 || @set.has seen key then
+          Err "A translation shortcut could not be registered. Check config.toml and other applications."
+        else
+          validateLoop shortcuts (i + 1) (@set.add seen key) (@array.push acc key)
+
+pub fn validateShortcuts : Array String -> Result (Array String) String
+pub fn validateShortcuts shortcuts =
+  validateLoop shortcuts 0 (@set.empty ()) []

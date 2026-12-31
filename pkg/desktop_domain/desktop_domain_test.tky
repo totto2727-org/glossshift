@@ -1,0 +1,114 @@
+-- Blackbox tests for desktop popup domain state machine and shortcut normalization.
+
+fn mustReqId : String -> @desktop_domain.RequestId
+fn mustReqId raw =
+  match @desktop_domain.makeRequestId raw with
+    | Some id -> id
+    | None -> @desktop_domain.formatDesktopRequestId 0 0
+
+fn streamingState : @desktop_domain.RequestId -> @desktop_domain.PopupState
+fn streamingState id =
+  let init = @desktop_domain.initialState "Ready" (@desktop_domain.defaultGuidance ())
+  (@desktop_domain.transition init (@desktop_domain.MsgRequest id "Japanese")).state
+
+test "RequestId rejects empty strings and formats desktop-gen-seq" =
+  let _ =
+    match @desktop_domain.makeRequestId "" with
+      | None -> @test.assertTrue true
+      | Some _ -> @test.assertTrue false
+  let id = @desktop_domain.formatDesktopRequestId 3 7
+  let _ = @test.assertEq (@desktop_domain.requestIdText id) "desktop-3-7"
+  @test.assertTrue (@desktop_domain.requestIdEq id (mustReqId "desktop-3-7"))
+
+test "popup domain concatenates deltas and rejects late events after completion" =
+  let first = mustReqId "first"
+  let s1 = @desktop_domain.acceptEvent (streamingState first) (@desktop_domain.Delta first "Hello")
+  let s2 = @desktop_domain.acceptEvent s1 (@desktop_domain.Delta first " world")
+  let complete = @desktop_domain.acceptEvent s2 (@desktop_domain.Finished first)
+  let _ = @test.assertEq complete.phase @desktop_domain.Complete
+  let _ = @test.assertEq complete.mode @desktop_domain.Markdown
+  let _ = @test.assertEq complete.sourceText "No text captured yet."
+  let _ = @test.assertEq complete.output "Hello world"
+  let _ = @test.assertEq complete.status "Translation complete"
+  let late = [
+    @desktop_domain.Started first "late",
+    @desktop_domain.Delta first "late",
+    @desktop_domain.Finished first,
+    @desktop_domain.Failed first "late"
+  ]
+  @array.fold (\_ ev ->
+    let next = @desktop_domain.acceptEvent complete ev
+    let _ = @test.assertEq next.phase @desktop_domain.Complete
+    let _ = @test.assertEq next.output "Hello world"
+    @test.assertEq next.sourceText "No text captured yet."
+  ) () late
+
+test "newer requests isolate stale captures, deltas, and failures" =
+  let first = mustReqId "first"
+  let second = mustReqId "second"
+  let t1 = @desktop_domain.transition (streamingState first) (@desktop_domain.MsgRequest second "English")
+  let _ = @test.assertEq (@array.len t1.directives) 1
+  let _ =
+    match @array.get t1.directives 0 with
+      | Some (@desktop_domain.DirStart id lang) ->
+        let _ = @test.assertTrue (@desktop_domain.requestIdEq id second)
+        @test.assertEq lang "English"
+      | _ -> @test.assertTrue false
+  let staleDelta = @desktop_domain.acceptEvent t1.state (@desktop_domain.Delta first "stale")
+  let _ = @test.assertEq staleDelta.output ""
+  let staleCap = @desktop_domain.transition t1.state (@desktop_domain.MsgCaptured first "stale")
+  let _ = @test.assertEq (@array.len staleCap.directives) 0
+  let _ = @test.assertEq staleCap.state.sourceText "No text captured yet."
+  let staleFail = @desktop_domain.transition t1.state (@desktop_domain.MsgEvent (@desktop_domain.Failed first "stale"))
+  let _ = @test.assertEq (@array.len staleFail.directives) 0
+  @test.assertEq staleFail.state.output ""
+
+test "failure reveals popup and invalidates request; mode toggle keeps raw text" =
+  let first = mustReqId "first"
+  let failed = @desktop_domain.transition (streamingState first) (@desktop_domain.MsgEvent (@desktop_domain.Failed first "Selection denied"))
+  let _ = @test.assertEq failed.state.phase @desktop_domain.Error
+  let _ = @test.assertEq failed.state.output "Selection denied"
+  let _ = @test.assertEq failed.state.status "Action required"
+  let _ =
+    match (@array.len failed.directives, @array.get failed.directives 0) with
+      | (1, Some @desktop_domain.DirReveal) -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let late = @desktop_domain.acceptEvent failed.state (@desktop_domain.Delta first "late")
+  let _ = @test.assertEq late.output "Selection denied"
+
+  let captured = (@desktop_domain.transition (streamingState first) (@desktop_domain.MsgCaptured first "# Raw")).state
+  let translated = @desktop_domain.acceptEvent captured (@desktop_domain.Delta first "**Translation**")
+  let plain = (@desktop_domain.transition translated (@desktop_domain.MsgSetMode @desktop_domain.Plain)).state
+  let _ = @test.assertEq (@desktop_domain.paneText plain @desktop_domain.Source) "# Raw"
+  let _ = @test.assertEq (@desktop_domain.paneText plain @desktop_domain.Translation) "**Translation**"
+  let copyT = @desktop_domain.transition plain (@desktop_domain.MsgCopy @desktop_domain.Translation)
+  let _ =
+    match (@array.len copyT.directives, @array.get copyT.directives 0) with
+      | (1, Some (@desktop_domain.DirCopy text)) -> @test.assertEq text "**Translation**"
+      | _ -> @test.assertTrue false
+  let hideT = @desktop_domain.transition plain @desktop_domain.MsgHide
+  let _ =
+    match (@array.len hideT.directives, @array.get hideT.directives 0) with
+      | (1, Some @desktop_domain.DirHide) -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let cancelT = @desktop_domain.transition plain @desktop_domain.MsgCancel
+  let _ = @test.assertEq cancelT.state.status "Translation cancelled"
+  match (@array.len cancelT.directives, @array.get cancelT.directives 0) with
+    | (1, Some @desktop_domain.DirStop) -> @test.assertTrue true
+    | _ -> @test.assertTrue false
+
+test "normalizeShortcut and validateShortcuts normalize spellings and reject duplicates" =
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Ctrl+Super+KeyJ") "cmd+ctrl+j"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut " Command + Control + j ") "cmd+ctrl+j"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Alt+Digit2") "alt+2"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Ctrl+BracketLeft") "ctrl+["
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Option+Slash") "alt+/"
+  let _ =
+    match @desktop_domain.validateShortcuts ["Ctrl+Super+KeyJ", "Alt+Digit2"] with
+      | Ok xs ->
+        let _ = @test.assertEq (@array.get xs 0) (Some "cmd+ctrl+j")
+        @test.assertEq (@array.get xs 1) (Some "alt+2")
+      | Err msg -> @test.assertEq msg ""
+  match @desktop_domain.validateShortcuts ["Ctrl+Super+KeyJ", "Command+Control+j"] with
+    | Err _ -> @test.assertTrue true
+    | Ok _ -> @test.assertTrue false

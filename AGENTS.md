@@ -1,125 +1,44 @@
 # GlossShift
 
-## Repository structure
+GlossShift translates text locally on Apple Silicon macOS using Tsukuyomi (`.tky`).
+Its native macOS popup (`GlossShift.app`) integrates Swift 6 AppKit and Accessibility APIs in-process via `foreign swift`; its standalone `gshift` CLI is a pure-native binary free of Swift, AppKit, and UI dependencies.
 
-```text
-src/lib.rs            Shared public library modules
-src/config.rs         XDG application settings and non-destructive legacy migration
-src/prompt.rs         Translation prompt construction
-src/llm.rs            Rig streaming worker and request events
-src/cli.rs            Public CLI path, language, and Markdown rendering helpers
-src/bin/gshift.rs     Markdown translation CLI binary
-src/main.rs           GPUI desktop binary wiring
-src/selection.rs      macOS Accessibility and clipboard fallback
-src/ui.rs             GPUI popup view and actions
-examples/              Starter TOML configuration and credentials
-packaging/             macOS application metadata
-Justfile               Local development and packaging recipes
-flake.nix              Darwin packages, overlay, and development shell
-package.nix            Nix Rust package definition
-```
+## Package map
+
+- `cmd/gshift/`: standalone pure-native `gshift` CLI entrypoint and runner.
+- `cmd/glossshift/`: native macOS `GlossShift.app` entrypoint, `tky.app.json`, and in-process `swift/GlossShiftSelection.swift` Accessibility capture (AppKit host and permissions come from `std/ui_desktop_macos`).
+- `pkg/{models,config,prompt,cli_plan,model,inference,autostart}`: shared pure policy, PLaMo 3 presets, loaders, prompt guards, preflight planner, resumable SHA-256 downloads, loopback `llama-server`, and LaunchAgent plist management.
+- `pkg/{selection,desktop_domain,desktop_controller,desktop_bridge}`: pure AX decoder, popup state machine, priority-mailbox actor controller, and AppKit JSON codecs.
+- `nix/`, `package.nix`, `flake.nix`, `macos/packaging/`, `scripts/generateIcons.swift`: Nix derivations, pinned toolchain, Metal `llama-server`, canonical packaging metadata, and vector icon generator.
 
 ## Development commands
 
-### Execution rules
+Run from the repository root inside `nix develop` (provides pinned `tky`, `just`, `swift`, and unmodified Metal `llama-server`; `.#ci` on `aarch64-darwin` and `x86_64-linux` provides `tky` and `just`):
 
-- Run commands from the repository root.
-- Cargo pins the independent [`llm-profiles`](https://github.com/totto2727-org/llm-profiles) library to Git revision `d3b3ede46fd823fe400aad85217537799b3ed40f` with its `rig` feature because the renamed library is not yet published to crates.io; no sibling checkout is required.
-- Standalone Nix packaging uses the same pinned Git dependency through `Cargo.lock` and its fixed output hash in `package.nix`; update both when changing the dependency revision, and do not claim a successful Nix build from Cargo checks alone.
-- Support macOS only until the project explicitly expands its platform scope.
-- Use the named Just recipes below instead of ad-hoc shell workflows; use Cargo directly only when a recipe cannot express the needed target.
-- Keep source code, configuration examples, commit messages, and source documentation in English; `README.md` and `AGENTS.md` are canonical and their Japanese translations are generated with `mdt`.
-- Do not create a separate `CLAUDE.md`; keep `AGENTS.md` as the canonical agent document.
-- Never commit real credentials, log API keys, or weaken a failing test or lint.
+| Command | Responsibility |
+| --- | --- |
+| `just ci` | Run `tky check .` and `tky test --no-sync .`. |
+| `just check` | Check types, imports, and lint rules across the workspace. |
+| `just test` | Run unit and contract tests (`tky test --no-sync .`). |
+| `just test-e2e` | Run loopback HTTP/HTTPS and scripted server E2E tests. |
+| `just build-cli` / `just package-app` | Build release `gshift` or macOS `GlossShift.app`. |
+| `just cli -- FILES... --lang LANGUAGE` | Run `gshift` via `tky run cmd/gshift`. |
+| `just generate-icons` | Regenerate `macos/packaging/` icons and sync `cmd/glossshift/`. |
 
-### Standard tasks
+Set `TKY_TARGET_DIR` outside the repository when invoking `tky` directly during local development.
 
-- `just fix` — Apply formatting and Clippy fixes.
-- `just fix-format` — Format all Rust sources with `cargo fmt --all`.
-- `just fix-lint` — Apply Clippy fixes with all targets, features, and denied warnings.
-- `just check` — Run format and Clippy checks.
-- `just check-format` — Check Rust formatting without changing files.
-- `just check-lint` — Run strict Clippy checks for every target and feature.
-- `just test` — Run the Rust unit tests.
-- `just build` — Build the debug binaries.
-- `just ci` — Run the complete local check, test, and build gate.
-- `just dev` — Run the desktop binary directly with Cargo.
-- `just run` — Build, ad-hoc sign, verify, and open `target/GlossShift.app`.
-- `just package-app` — Build and verify the local application bundle without opening it.
-- `mdt --lang ja --force README.md` — Regenerate the Japanese README source output.
-- `mdt --lang ja --force AGENTS.md` — Regenerate the Japanese AGENTS source output.
+## Core principles
 
-### CLI reference
+- **Architecture & packaging**: Keep `cmd/gshift` and its dependency closure free of Swift, AppKit, and UI; keep `pkg/selection` pure `.tky`. Keep `foreign swift` and `tky.app.json` paths package-relative with no `../` segments or symlinks (`"icon": "GlossShift.icns"`). Keep `nixpkgs-llama` pinned at `d4f25a3e562008648d45bcf2d70bcc7422cad84e`, and keep Nix derivations test-free (via `lib.fileset`) and check-free.
+- **Local inference & security**: Spawn only packaged `llama-server` on `127.0.0.1` port `0` with a 32-byte CSPRNG auth key in a `0600` temp file and minimal `HOME`/`TMPDIR` env. Download models via native resumable HTTPS (`std/http_native`) with full SHA-256 verification before atomic cache publication; require explicit `contextSize` for unknown custom GGUFs. Use unified `std/platform.FileSystem` and `std/plist` with zero `curl`, `coreutils`, `sha256sum`, or `launchctl` subprocesses.
+- **Desktop & Accessibility**: Run `std/ui_desktop_macos` (`NativeMacosPermissions`) for AppKit/permissions and in-process `GlossShiftSelection.swift` with 0.5 s timeouts for two-stage selected-text capture: pure macOS Accessibility API primary (zero clipboard touch on `.found` or `.emptySupported`) plus Copy/clipboard fallback only when AX is `.unsupported` (with pasteboard snapshot/restore and fail-closed `selection-unavailable` if `changeCount` does not advance), rejecting whitespace-only and `> 1_048_576` byte selections, with zero raw OS error, clipboard-content, or selected-text leakage.
+- **Code & repository hygiene**: Use explicit `tky.pkg` imports without redundant `as` aliases (`TKY-LINT-016`), never re-list `std/prelude`, put loopback server tests in `*_e2e_test.tky` (`TKY-LINT-010`), and verify zero Perceus RC leaks with `TKY_RT_STATS=1`. Use zero Python or ad-hoc `.mjs` scripts. Keep source, commits, and canonical docs in English; keep `AGENTS.md` canonical (no `CLAUDE.md` or `.ja.md` duplicates); never commit `_build/`, `.tky-cache/`, `tmp/`, `result*`, or credentials.
 
-Run the CLI from the repository root with `just cli FILES... --lang LANGUAGE [OPTIONS]`; the equivalent direct command is `cargo run --bin gshift -- FILES... --lang LANGUAGE [OPTIONS]`. The `gshift` binary always reuses the desktop application's XDG application settings, shared agent provider, source language, timeout values, and named credential; it has no separate model, prompt, or token settings.
+## Specifications and docs
 
-The positional `FILES...` accepts one or more Markdown files with `.md` or `.mbt.md` suffixes and preserves their input order. `--lang`/`-l` is required and accepts a non-empty ASCII language code containing only letters, digits, and internal hyphens; it is trimmed and lowercased before use. `--force`/`-f` permits replacing existing sibling outputs and conflicts with `--stdout`. `--stdout` writes translations to standard output instead of files. `--color auto|always|never` controls ANSI Markdown highlighting, requires `--stdout`, and defaults to `auto`.
-
-Before loading configuration or translating, the CLI resolves every sibling output and rejects batches whose outputs collide with any input or with one another. Without `--stdout`, it creates one sibling path per input by inserting `.<language>` before `.md`, preserves the compound `.mbt.md` extension, and replaces an existing trailing `.ja` or `.en` segment. It refuses an existing output, including a symbolic link, unless `--force` is present. With `--force`, a symbolic link is removed and replaced by a regular output file without modifying its target. The CLI never writes ANSI escapes to files.
-
-Inputs are translated sequentially in their command-line order. With `--stdout`, translation bodies are concatenated in that same order without inserted separators. With `--stdout --color auto`, redirected stdout remains byte-plain and each provider delta is flushed immediately, while terminal stdout buffers each translation until completion and then renders it with Tree-sitter Markdown ANSI styles. `--color never` keeps output plain and streamed even on a terminal. `--color always` buffers each completed translation and emits ANSI styles even when stdout is redirected.
-
-Examples:
-
-```bash
-just cli README.md AGENTS.md --lang ja --force
-just cli README.md AGENTS.md --lang ja --stdout
-just cli README.md AGENTS.md --lang ja --stdout --color never
-just cli README.md --lang ja --stdout --color always
-```
-
-### Configuration and credentials
-
-The application configuration root is resolved through `xdg::BaseDirectories`, defaults to `~/.config/glossshift`, and honors `XDG_CONFIG_HOME`.
-The independent `llm-profiles` crate owns shared provider definitions in `~/.agents/config.toml`, named keys in `~/.agents/credentials.toml`, and their validation and permissions.
-`AGENTS_CONFIG` selects an absolute shared config path, with credentials beside it, rather than searching the current directory.
-Treat shortcut strings, TOML content, Accessibility values, and HTTP responses as untrusted boundary input.
-Tests must select temporary shared paths and must never load or migrate the developer's real home configuration.
-Legacy provider migration preserves the original GlossShift files and never overwrites shared files.
-
-The shared agent configuration retains multiple named OpenAI-compatible providers and a selected `active_provider`.
-Provider URLs, models, credentials, headers, and positive timeouts are validated by `llm-profiles`; first-chunk and stream-idle timeouts default to 30 and 60 seconds.
-Optional `[providers.<name>.request_parameters]` JSON fields are forwarded through its Rig adapter, and `${session_id}` header placeholders receive one UUID per translation.
-GlossShift validates unique hotkeys, non-empty target languages, and positive window dimensions at least as large as their minimums.
-
-## Architecture
-
-### Shared library boundary
-
-The GlossShift library owns application configuration, prompt construction, and translation streaming so the desktop and CLI binaries use the same contract.
-`llm-profiles` owns library-neutral resolved providers, credential handling, and conversion to Rig through its optional `rig` feature, independently of GlossShift and GPUI.
-`config.rs` loads application settings and handles legacy migration, `prompt.rs` builds translation-only prompts, and `llm.rs` emits request-scoped `TranslationEvent` values using the crate's `rig_agent_builder(Some(&session_id))`, adding the translation preamble before building the agent.
-
-### Desktop boundary
-
-The GPUI application thread owns the popup entity, global-hotkey manager, window actions, and shared two-worker Tokio runtime. `selection.rs` is the only module that accesses macOS Accessibility and clipboard APIs; `ui.rs` is the only module that mutates GPUI view state. The popup keeps its window alive when closed, cancels older streams when a newer shortcut starts, and ignores events whose `RequestId` is stale.
-
-### CLI boundary
-
-`cli.rs` owns language validation, Markdown sibling-path resolution, batch output preflight, and Tree-sitter ANSI rendering. `gshift` owns ordered file/stdout I/O and feeds each input sequentially to the shared `llm::translate` function. Bounded channels isolate the desktop UI and streaming worker, and cancellation is observed at the provider stream boundary.
-
-### Packaging boundary
-
-Both binaries are included in the Rust and Nix package outputs. The default flake overlay publishes `glossshift` and `gshift` with matching `meta.mainProgram` values, and the package derivation exposes the desktop binary through a stable `GlossShift.app` bundle layout.
-
-## Development tools
-
-- **Rust and Cargo**: Compile, test, format, and lint the 2024-edition package with `unsafe_code` forbidden and strict Clippy lints.
-- **Just**: Provides the repository's named development, validation, CLI, and macOS packaging workflows.
-- **Nix flakes**: Provide Darwin package outputs, the reusable overlay, and a development shell with the Rust toolchain and Just; run `nix develop` before the named recipes when those tools are not installed locally.
-- **mdt**: Generates the Japanese source-document translations with the configured OpenCode or Codex adapter.
-- **GPUI**: Supplies the native-title-bar, resizable desktop popup and application-thread UI model.
-- **Rig**: Supplies OpenAI Chat Completions streaming, including custom compatible base URLs.
-- **global-hotkey and macOS Accessibility crates**: Provide global shortcut registration and safe selection capture boundaries.
-- **Tree-sitter**: Provides Markdown syntax highlighting for colorized terminal output.
-
-## Package-specific rules
-
-- Keep production source files below 250 lines when practical and preserve the existing module responsibility boundaries.
-- Use bounded channels across callback, UI, CLI, and network boundaries, and attach a request ID to every streaming event.
-- Cancel the active stream before starting a newer translation and do not allow stale events to overwrite current UI state.
-- Keep ANSI escapes out of generated files and redirected stdout in automatic color mode.
-- Regenerate and commit `README.ja.md` and `AGENTS.ja.md` with `mdt --lang ja --force README.md` and `mdt --lang ja --force AGENTS.md` beside their English sources after either source document changes.
-- Preserve the relative links in both source documents and the exact share-artifact provenance footer at the end of each English source.
-
-_This AGENTS.md was generated from the [share-artifact skill](https://raw.githubusercontent.com/totto2727-org/agent/refs/heads/main/plugins/totto2727-coding/skills/share-artifact/SKILL.md) and [AGENTS template](https://raw.githubusercontent.com/totto2727-org/agent/refs/heads/main/plugins/totto2727-coding/skills/share-artifact/agents/template.md)._
+- [specs/translation-plan.fsl](./specs/translation-plan.fsl) — `gshift` CLI dispatch, preflight validation, symlink safety, and output styling.
+- [specs/inference-policy.fsl](./specs/inference-policy.fsl) — local config, SHA-256 cache integrity, loopback `llama-server`, and `RequestId` isolation.
+- [specs/desktop-lifecycle.fsl](./specs/desktop-lifecycle.fsl) — LaunchAgent autostart safety, `--background` startup, and popup/tray/scope lifecycle.
+- [docs/runtime-architecture.md](./docs/runtime-architecture.md) — entrypoints, pure packages, in-process Swift boundary, and security guarantees.
+- [docs/desktop-integration.md](./docs/desktop-integration.md) — tray, bundle metadata, autostart, verification flags, AX capture, and hotkeys.
+- [docs/dependency-compatibility.md](./docs/dependency-compatibility.md) — Tsukuyomi toolchain, pinned `llama-server`, `std/plist`, and macOS requirements.
