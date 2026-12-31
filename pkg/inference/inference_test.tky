@@ -1,0 +1,69 @@
+-- Unit tests for pure pkg/inference validation, budgeting, and SSE frame decoding.
+
+fn mkCfg : @models.PromptKind -> String -> String -> Int -> Int -> @config.LocalConfig
+fn mkCfg kind uri sha ctx maxTok =
+  @config.LocalConfig {
+    sourceLanguage = "auto",
+    model = @models.ModelSource {
+      prompt = kind,
+      sha256 = sha,
+      supportedLanguages = None,
+      uri = uri
+    },
+    cacheDirectory = "/tmp/unused",
+    contextSize = ctx,
+    maxTokens = maxTok
+  }
+
+test "inference helpers validate multipart GGUF, loopback origin, tail cap, budget, and SSE frames" =
+  let _ = @test.assertTrue (@inference.isMultipartGguf "/m/model-00001-of-00004.gguf")
+  let _ = @test.assertTrue (not (@inference.isMultipartGguf "/m/model-Q4_K_M.gguf"))
+  let _ = @test.assertEq (@inference.extractLoopbackOrigin "llama server listening on http://127.0.0.1:43210 ready") (Some "http://127.0.0.1:43210")
+  let _ = @test.assertEq (@inference.extractLoopbackOrigin "listening on http://0.0.0.0:8080") None
+  let _ = @test.assertEq (@inference.extractLoopbackOrigin "listening on http://127.0.0.1:70000") None
+  let _ = @test.assertEq (@inference.appendBoundedTail "abcdef" "ghij" 6) "efghij"
+
+  let srv = @inference.LocalServer { origin = "http://127.0.0.1:9000", key = "secret" }
+  let _ =
+    match @inference.validateLoopbackTarget srv "/tokenize" with
+      | Ok u -> @test.assertEq u "http://127.0.0.1:9000/tokenize"
+      | Err _ -> @test.assertTrue false
+  let badSrv = @inference.LocalServer { origin = "http://192.168.1.2:9000", key = "secret" }
+  let _ =
+    match @inference.validateLoopbackTarget badSrv "/tokenize" with
+      | Ok _ -> @test.assertTrue false
+      | Err _ -> @test.assertTrue true
+  let _ =
+    match @inference.validateLoopbackTarget srv "/bad?query=1" with
+      | Ok _ -> @test.assertTrue false
+      | Err _ -> @test.assertTrue true
+
+  let cfg = mkCfg @models.Plamo "file:///m.gguf" "0000000000000000000000000000000000000000000000000000000000000000" 512 300
+  let _ =
+    match @inference.computeBudget 100 cfg with
+      | Ok b -> @test.assertEq b 300
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @inference.computeBudget 400 cfg with
+      | Ok b -> @test.assertEq b 112
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @inference.computeBudget 512 cfg with
+      | Ok _ -> @test.assertTrue false
+      | Err e ->
+        let info = @inference.toErrorInfo e
+        @test.assertEq info.code @inference.ContextTooLong
+
+  match @inference.decodeCompletionFrame "{\"content\":\"\",\"stop\":true,\"stop_type\":\"limit\"}" with
+    | Err _ -> @test.assertTrue false
+    | Ok frame ->
+      match @inference.checkFrameOutcome frame with
+        | Ok _ -> @test.assertTrue false
+        | Err e -> @test.assertEq (@inference.toErrorInfo e).code @inference.OutputTooLong
+
+  match @inference.decodeCompletionFrame "{\"content\":\"\",\"stop\":true,\"stop_type\":\"word\"}" with
+    | Err _ -> @test.assertTrue false
+    | Ok frame ->
+      match @inference.checkFrameOutcome frame with
+        | Ok done -> @test.assertTrue done
+        | Err _ -> @test.assertTrue false

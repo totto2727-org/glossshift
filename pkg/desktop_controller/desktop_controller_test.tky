@@ -1,0 +1,153 @@
+-- Blackbox tests for desktop controller mailbox priority, cancellation, RequestId isolation, and replay=1 snapshots.
+
+layer BasicPorts : @desktop_controller.DesktopPorts with { Async, Mut } = {
+  initialStatus = \() -> "Ready",
+  sourceLanguage = \() -> "auto",
+  capture = \() -> Ok "Hello",
+  translate = \id _ _ _ mb _ ->
+    let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "Kon")
+    let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "nichiwa")
+    let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Finished id)
+    Ok true,
+  cancelHook = \_ -> Ok (),
+  copy = \_ -> Ok (),
+  reveal = \() -> Ok (),
+  hide = \() -> Ok (),
+  quit = \() -> Ok ()
+}
+
+scoped layer SlowCancelPorts : @desktop_controller.DesktopPorts with { Async, Clock, Mut } = {
+  acquire = @ref.new 0,
+  release = \_ -> (),
+  make = \cancelCount ->
+    {
+      initialStatus = \() -> "Ready",
+      sourceLanguage = \() -> "auto",
+      capture = \() -> Ok "src",
+      translate = \id _ target _ mb cancelSig ->
+        if target == "Slow" then
+          let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "slow-partial")
+          let _ = @deferred.await cancelSig
+          let _ = @clock.sleepMs 5
+          let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "stale-after-cancel")
+          Ok true
+        else
+          let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "fast-done")
+          let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Finished id)
+          Ok true,
+      cancelHook = \_ ->
+        let _ = @ref.inc cancelCount
+        Ok (),
+      copy = \_ ->
+        if @ref.get cancelCount >= 1 then Ok ()
+        else Err "cancelHook did not run",
+      reveal = \() -> Ok (),
+      hide = \() -> Ok (),
+      quit = \() -> Ok ()
+    }
+}
+
+layer RevealFailPorts : @desktop_controller.DesktopPorts with { Async, Mut } = {
+  initialStatus = \() -> "Ready",
+  sourceLanguage = \() -> "auto",
+  capture = \() -> Ok "src",
+  translate = \id _ _ _ mb _ ->
+    let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id "ok")
+    let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Finished id)
+    Ok true,
+  cancelHook = \_ -> Ok (),
+  copy = \_ -> Ok (),
+  reveal = \() -> Err "window reveal failed",
+  hide = \() -> Ok (),
+  quit = \() -> Ok ()
+}
+
+fn waitForStatus : @desktop_controller.PopupController -> String -> Int -> Bool with { Async, Clock, Mut }
+fn waitForStatus ctrl want tries =
+  if tries <= 0 then false
+  else
+    let snap = @desktop_controller.snapshot ctrl
+    if snap.status == want then true
+    else
+      let _ = @clock.sleepMs 5
+      waitForStatus ctrl want (tries - 1)
+
+test "mailbox polls cancellation > urgent > controls > events and recovers on control overflow" =
+  let mb = @desktop_controller.makeMailboxes ()
+  let id = @desktop_domain.formatDesktopRequestId 1 1
+  let _ = @desktop_controller.emit mb (@desktop_domain.MsgEvent (@desktop_domain.Delta id "ev"))
+  let _ = @desktop_controller.send mb @desktop_domain.MsgHide
+  let _ = @desktop_controller.notify mb (@desktop_domain.MsgActionFailed "urgent")
+  let _ = @desktop_controller.requestCancel mb
+
+  let p0 = @desktop_controller.poll mb
+  let p1 = @desktop_controller.poll mb
+  let p2 = @desktop_controller.poll mb
+  let _ = @test.assertEq p0 (Some @desktop_domain.MsgCancel)
+  let _ = @test.assertEq p1 (Some (@desktop_domain.MsgActionFailed "urgent"))
+  let _ = @test.assertEq p2 (Some (@desktop_domain.MsgEvent (@desktop_domain.Delta id "ev")))
+  let _ = @test.assertEq (@desktop_controller.poll mb) None
+
+  -- Fill bounded(16) controls and verify 17th send clears controls and raises urgent busy error
+  let _ = @array.fold (\_ _ -> @desktop_controller.send mb @desktop_domain.MsgHide) () [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  let overflowMsg = @desktop_controller.poll mb
+  let _ = @test.assertEq overflowMsg (Some (@desktop_domain.MsgActionFailed "The translation queue is busy. Try the shortcut again."))
+  let _ = @test.assertEq (@desktop_controller.poll mb) None
+  @desktop_controller.shutdown mb
+
+fn withTestController :
+  (@desktop_controller.PopupController -> a with { @desktop_controller.DesktopPorts, Async, Clock, Mut, Test }) ->
+  a with { @desktop_controller.DesktopPorts, Async, Clock, Mut, Test }
+fn withTestController use =
+  let ctrl = @desktop_controller.startController None
+  @scope.ensuring
+    (\() -> use ctrl)
+    (\() -> @desktop_controller.stopController ctrl)
+
+test "controller streams deltas, coalesces replay=1 snapshots, and handles submit validation" =
+  withTestController (\ctrl ->
+    let _ = @desktop_controller.submit ctrl "   " "Japanese"
+    let _ = @test.assertTrue (waitForStatus ctrl "Action required" 100)
+    let _ = @desktop_controller.request ctrl "Japanese"
+    let _ = @test.assertTrue (waitForStatus ctrl "Translation complete" 100)
+    let snap = @desktop_controller.snapshot ctrl
+    let _ = @test.assertEq snap.sourceText "Hello"
+    let _ = @test.assertEq snap.output "Konnichiwa"
+    let _ = @test.assertEq snap.phase @desktop_domain.Complete
+
+    -- Late subscriber receives only the latest coalesced snapshot (replay = 1)
+    let replayed = @pubsub.subscribe (@desktop_controller.updates ctrl) (\sub -> @pubsub.takeAll sub)
+    let _ = @test.assertEq (@array.len replayed) 1
+    match @array.get replayed 0 with
+      | Some s -> @test.assertEq s.output "Konnichiwa"
+      | None -> @test.assertTrue false)
+    |> Effect.provide BasicPorts
+
+test "controller cancels active fiber, isolates stale RequestId events, and handles copy/reveal errors" =
+  let _ =
+    withTestController (\ctrl ->
+      let _ = @desktop_controller.request ctrl "Slow"
+      let _ = @clock.sleepMs 25
+      let _ = @desktop_controller.request ctrl "Fast"
+      let _ = @test.assertTrue (waitForStatus ctrl "Translation complete" 100)
+      let snap = @desktop_controller.snapshot ctrl
+      let _ = @test.assertEq snap.output "fast-done"
+
+      -- copy succeeds only if cancelHook fired during replacement
+      let _ = @desktop_controller.copy ctrl @desktop_domain.Translation
+      let _ = @test.assertTrue (waitForStatus ctrl "Text copied" 100)
+
+      -- explicit cancel while Streaming transitions to Translation cancelled
+      let _ = @desktop_controller.request ctrl "Slow"
+      let _ = @test.assertTrue (waitForStatus ctrl "Translating to Slow" 100)
+      let _ = @desktop_controller.cancel ctrl
+      @test.assertTrue (waitForStatus ctrl "Translation cancelled" 100))
+      |> Effect.provide SlowCancelPorts
+
+  withTestController (\ctrl ->
+    let _ = @desktop_controller.request ctrl "Japanese"
+    let _ = @test.assertTrue (waitForStatus ctrl "Action required" 100)
+    let snap = @desktop_controller.snapshot ctrl
+    let _ = @test.assertEq snap.phase @desktop_domain.Error
+    @test.assertEq snap.output "window reveal failed")
+    |> Effect.provide RevealFailPorts

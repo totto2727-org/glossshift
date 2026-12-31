@@ -1,0 +1,60 @@
+-- Blackbox tests for pinned PLaMo 3 Translate presets.
+
+fn checkPreset : @models.Preset -> Unit with { Test }
+fn checkPreset p =
+  let _ = @test.assertEq p.contextLimit 262144
+  let _ = @test.assertEq p.contextSize 262144
+  let _ = @test.assertEq p.maxTokens 262144
+  let _ = @test.assertEq p.model.prompt @models.Plamo
+  let _ = @test.assertEq (@str.len p.model.sha256) 64
+  match p.model.supportedLanguages with
+    | Some ls -> @test.assertEq (@array.len ls) 53
+    | None -> @test.assertTrue false
+
+test "models defines four pinned 262144-context presets and 53 languages" =
+  let all = @models.presets ()
+  let _ = @test.assertEq (@array.len all) 4
+  let _ = @test.assertEq (@array.len (@models.supportedLanguages ())) 53
+  let _ = @test.assertEq (@models.defaultId ()) "plamo-3-translate-0.8b"
+  let def = @models.defaultModel ()
+  let _ = @test.assertEq def.sha256 "70891ec70dc7ab4205745a38307867c2881b99239f20327927633abfe4bc9ec6"
+  let _ = @test.assertTrue (@str.contains (@models.notice ()) "PLaMo Community License")
+  @array.fold (\_ p -> checkPreset p) () all
+
+test "models lookups match exact IDs and case-insensitive SHA-256 digests" =
+  let _ =
+    match @models.findById "plamo-3-translate-2b" with
+      | Some p -> @test.assertEq p.model.sha256 "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13"
+      | None -> @test.assertTrue false
+  let _ =
+    match @models.findById "plamo-3-translate-32b" with
+      | Some _ -> @test.assertTrue false
+      | None -> @test.assertTrue true
+  let _ =
+    match @models.findBySha256 "94E5D3F91B421F7C8900DDAAC27B11A19F7441426C954BBB25A2FD60A1640187" with
+      | Some p -> @test.assertEq p.id "plamo-3-translate-8b"
+      | None -> @test.assertTrue false
+  match @models.findBySha256 "0000000000000000000000000000000000000000000000000000000000000000" with
+    | Some _ -> @test.assertTrue false
+    | None -> @test.assertTrue true
+
+test "PromptKind schema round-trips lowercase aliases" =
+  let ok =
+    (
+      let p1 = @schema.decodeString @models.PromptKind.schema "\"plamo\""
+      let p2 = @schema.decodeString @models.PromptKind.schema "\"chat\""
+      let _ = @test.assertEq p1 @models.Plamo
+      let _ = @test.assertEq p2 @models.Chat
+      let _ = @test.assertEq (@schema.encodeString @models.PromptKind.schema @models.Plamo) "\"plamo\""
+      let _ = @test.assertEq (@schema.encodeString @models.PromptKind.schema @models.Chat) "\"chat\""
+      true
+    ) |> catch
+      | @schema.DecodeError { path = _, message = _ } -> false
+  let rejected =
+    (
+      let _ = @schema.decodeString @models.PromptKind.schema "\"Plamo\""
+      false
+    ) |> catch
+      | @schema.DecodeError { path = _, message = _ } -> true
+  let _ = @test.assertTrue ok
+  @test.assertTrue rejected

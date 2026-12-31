@@ -1,0 +1,36 @@
+-- Blackbox tests for pure Accessibility selection decoding and validation.
+
+fn repeatStr : String -> Int -> String
+fn repeatStr unit count =
+  if count <= 0 then ""
+  else if count == 1 then unit
+  else
+    let half = repeatStr unit (count / 2)
+    if count % 2 == 0 then half ++ half
+    else half ++ half ++ unit
+
+fn assertSelErr : Result a @selection.SelectionError -> @selection.SelectionErrorCode -> String -> Unit with { Test }
+fn assertSelErr res expectedCode expectedMsg =
+  match res with
+    | Ok _ -> @test.assertTrue false
+    | Err err ->
+      let info = @selection.toErrorInfo err
+      let _ = @test.assertEq info.code expectedCode
+      @test.assertEq info.message expectedMsg
+
+test "parsePermissionJson handles granted, denied, error, and invalid payloads" =
+  let _ = @test.assertEq (@selection.parsePermissionJson (@selection.formatPermissionJson true)) (Ok true)
+  let _ = @test.assertEq (@selection.parsePermissionJson (@selection.formatPermissionJson false)) (Ok false)
+  let _ = assertSelErr (@selection.parsePermissionJson "{\"kind\":\"error\",\"schemaVersion\":1,\"code\":\"permission-required\"}") @selection.PermissionRequired "Enable Accessibility access for GlossShift in System Settings."
+  let _ = assertSelErr (@selection.parsePermissionJson "{\"kind\":\"permission\",\"schemaVersion\":2,\"granted\":true}") @selection.InvalidResponse "The selection helper returned invalid data."
+  assertSelErr (@selection.parsePermissionJson "not-json") @selection.InvalidResponse "The selection helper returned invalid data."
+
+test "parseSelectionJson accepts valid UTF-8 and enforces error mapping and size limits" =
+  let _ = @test.assertEq (@selection.parseSelectionJson "{\"kind\":\"selection\",\"schemaVersion\":1,\"text\":\"こんにちは世界\"}") (Ok "こんにちは世界")
+  let _ = assertSelErr (@selection.parseSelectionJson "{\"kind\":\"selection\",\"schemaVersion\":1,\"text\":\"  \\n\\t  \"}") @selection.NoSelection "No text is selected."
+  let big = repeatStr "a" 1048577
+  let _ = assertSelErr (@selection.parseSelectionJson ("{\"kind\":\"selection\",\"schemaVersion\":1,\"text\":\"" ++ big ++ "\"}")) @selection.SelectionTooLarge "The selected text is too large."
+  let _ = assertSelErr (@selection.parseSelectionJson "{\"kind\":\"error\",\"schemaVersion\":1,\"code\":\"selection-unavailable\"}") @selection.SelectionUnavailable "The focused application does not expose selected text."
+  let _ = assertSelErr (@selection.parseSelectionJson "{\"kind\":\"error\",\"schemaVersion\":1,\"code\":\"no-selection\"}") @selection.NoSelection "No text is selected."
+  let _ = assertSelErr (@selection.parseSelectionJson "{\"kind\":\"error\",\"schemaVersion\":1,\"code\":\"selection-too-large\"}") @selection.SelectionTooLarge "The selected text is too large."
+  assertSelErr (@selection.parseSelectionJson "{\"kind\":\"error\",\"schemaVersion\":1,\"code\":\"unknown-code\"}") @selection.InvalidResponse "Selection capture failed. Select text again."

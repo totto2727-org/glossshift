@@ -1,0 +1,284 @@
+-- Local llama-server subprocess startup, bounded diagnostic parsing, and validation.
+
+pub fn maxDiagnosticChars : Unit -> Int
+pub fn maxDiagnosticChars () = 8192
+
+pub fn isMultipartGguf : String -> Bool
+pub fn isMultipartGguf modelPath =
+  match @regex.compile "(?i)-[0-9]+-of-[0-9]+\\.gguf$" with
+    | Err _ -> false
+    | Ok re -> @regex.isMatch re modelPath
+
+pub fn appendBoundedTail : String -> String -> Int -> String
+pub fn appendBoundedTail previous chunk maxChars =
+  let combined = previous ++ chunk
+  let n = @str.len combined
+  if n <= maxChars then combined
+  else @str.sliceClamped combined (n - maxChars) n
+
+pub fn extractLoopbackOrigin : String -> Option String
+pub fn extractLoopbackOrigin text =
+  match @regex.compile "listening on http://127\\.0\\.0\\.1:([0-9]{1,5})" with
+    | Err _ -> None
+    | Ok re ->
+      match @regex.captures re text with
+        | None -> None
+        | Some cap ->
+          match @array.get cap.groups 0 with
+            | Some (Some m) ->
+              match @str.parseInt m.text with
+                -- tky-lint-ignore: no-manual-url-assembly -- validated numeric loopback port extracted from llama-server diagnostic
+                | Some port -> if port >= 1 && port <= 65535 then Some ("http://127.0.0.1:" ++ m.text) else None
+                | None -> None
+            | _ -> None
+
+pub fn serverArgs : String -> String -> Int -> Array String
+pub fn serverArgs modelPath keyFile contextSize =
+  [
+    "--model", modelPath,
+    "--host", "127.0.0.1",
+    "--port", "0",
+    "--api-key-file", keyFile,
+    "--ctx-size", @int.toString contextSize,
+    "--parallel", "1",
+    "--no-webui",
+    "--no-context-shift",
+    "--jinja"
+  ]
+
+fn readCell : Queue a -> a with { Async, Mut }
+fn readCell cell =
+  let v = @queue.take cell
+  let _ = @queue.offer cell v
+  v
+
+fn swapCell : Queue a -> a -> a with { Async, Mut }
+fn swapCell cell next =
+  let prev = @queue.take cell
+  let _ = @queue.offer cell next
+  prev
+
+fn monitorPipeLoop :
+  @platform.PipedProcess -> Bool -> Queue String -> Queue (Option String) -> Unit with { @platform.Process, Async, Mut }
+fn monitorPipeLoop proc isStderr tailCell originCell =
+  let res =
+    (
+      if isStderr then Ok (@platform.Process.readStderr proc 4096)
+      else Ok (@platform.Process.readStdout proc 4096)
+    ) |> catch | @platform.PlatformError { kind = _, message = _ } -> Err ()
+  match res with
+    | Err () -> ()
+    | Ok chunk ->
+      if @str.len chunk == 0 then ()
+      else
+        let prev = @queue.take tailCell
+        let next = appendBoundedTail prev chunk (maxDiagnosticChars ())
+        let _ = @queue.offer tailCell next
+        let _ =
+          match extractLoopbackOrigin next with
+            | Some origin ->
+              let _ = swapCell originCell (Some origin)
+              ()
+            | None -> ()
+        monitorPipeLoop proc isStderr tailCell originCell
+
+fn runPipeMonitor :
+  @platform.PipedProcess -> Bool -> Queue String -> Queue (Option String) -> Deferred Unit -> Unit with { @platform.Process, Async, Mut }
+fn runPipeMonitor proc isStderr tailCell originCell doneSig =
+  @scope.ensuring
+    (\() -> monitorPipeLoop proc isStderr tailCell originCell)
+    (\() ->
+      let _ = @deferred.succeed doneSig ()
+      ())
+
+fn cleanupKeyDir : String -> Unit with { @platform.FileSystem }
+fn cleanupKeyDir dir =
+  @platform.FileSystem.remove dir
+    |> catch | @platform.PlatformError { kind = _, message = _ } -> ()
+
+pub fn stopServerInstance : ServerInstance -> Unit with { @platform.FileSystem, @platform.Process, Async, Mut }
+pub fn stopServerInstance inst =
+  let _ =
+    @platform.Process.terminate inst.proc 2000
+      |> catch | @platform.PlatformError { kind = _, message = _ } -> @platform.Signaled 9
+  let _ = @deferred.await inst.outDone
+  let _ = @deferred.await inst.errDone
+  cleanupKeyDir inst.keyDir
+
+fn validateServerProps : LocalServer -> @config.LocalConfig -> Unit ! [TranslationError] with { Ffi }
+fn validateServerProps server cfg =
+  let props = serverFetchJson server "/props" None (@http_native.noCancelToken ()) 15000
+  let bosToken =
+    match @json.getField props "bos_token" with
+      | Some (@json.JString s) -> s
+      | _ -> raise (inferenceFailed ())
+  let chatTemplate =
+    match @json.getField props "chat_template" with
+      | Some (@json.JString s) -> s
+      | _ -> raise (inferenceFailed ())
+  match cfg.model.prompt with
+    | @models.Plamo ->
+      if bosToken != "<|plamo:bos|>" then
+        raise (TranslationError {
+          code = InvalidConfig,
+          message = "The PFML3 prompt requires a PLaMo 3 GGUF model."
+        })
+      else ()
+    | @models.Chat ->
+      if @str.len (@str.trim chatTemplate) == 0 then
+        raise (TranslationError {
+          code = InvalidConfig,
+          message = "The GGUF model requires a chat template."
+        })
+      else ()
+
+fn validateServerModels : LocalServer -> @config.LocalConfig -> Unit ! [TranslationError] with { Ffi }
+fn validateServerModels server cfg =
+  let payload = serverFetchJson server "/v1/models" None (@http_native.noCancelToken ()) 15000
+  match @json.getField payload "data" with
+    | Some (@json.JArray items) ->
+      if @array.len items != 1 then
+        raise (TranslationError {
+          code = InvalidConfig,
+          message = "The configured context exceeds the GGUF model context limit."
+        })
+      else
+        match @array.get items 0 with
+          | Some modelObj ->
+            match @json.getField modelObj "meta" with
+              | Some meta ->
+                let nCtx =
+                  match @json.getField meta "n_ctx" with
+                    | Some (@json.JInt n) -> n
+                    | _ -> raise (inferenceFailed ())
+                let nCtxTrain =
+                  match @json.getField meta "n_ctx_train" with
+                    | Some (@json.JInt n) -> n
+                    | _ -> raise (inferenceFailed ())
+                if nCtxTrain < cfg.contextSize || nCtx < cfg.contextSize then
+                  raise (TranslationError {
+                    code = InvalidConfig,
+                    message = "The configured context exceeds the GGUF model context limit."
+                  })
+                else ()
+              | None -> raise (inferenceFailed ())
+          | None -> raise (inferenceFailed ())
+    | _ -> raise (inferenceFailed ())
+
+pub fn validateServer : LocalServer -> @config.LocalConfig -> Unit ! [TranslationError] with { Ffi }
+pub fn validateServer server cfg =
+  let _ = validateServerProps server cfg
+  validateServerModels server cfg
+
+fn waitForServerLoop :
+  @platform.PipedProcess -> String -> Queue (Option String) -> Int -> LocalServer ! [TranslationError] with { @platform.Process, Ffi, Async, Clock, Mut }
+fn waitForServerLoop proc key originCell deadlineMs =
+  if @clock.nowMs () >= deadlineMs then
+    raise (serverUnavailable ())
+  else
+    let running =
+      @platform.isRunning proc
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> false
+    if not running then
+      raise (serverUnavailable ())
+    else
+      match readCell originCell with
+        | Some origin ->
+          let srv = LocalServer { origin = origin, key = key }
+          if serverHealthy srv then srv
+          else
+            let _ = @clock.sleepMs 50
+            waitForServerLoop proc key originCell deadlineMs
+        | None ->
+          let _ = @clock.sleepMs 50
+          waitForServerLoop proc key originCell deadlineMs
+
+fn isAllowedExecutable : String -> Bool
+fn isAllowedExecutable executable =
+  executable == "llama-server" || @platform.pathIsAbsolute executable
+
+fn findTmpRoot : Array (String, String) -> String
+fn findTmpRoot envPairs =
+  let found =
+    @array.fold (\acc pair ->
+      let (k, v) = pair
+      match acc with
+        | Some _ -> acc
+        | None -> if k == "TMPDIR" && @str.len v > 0 then Some v else None) None envPairs
+  match found with
+    | Some d -> d
+    | None -> "/tmp"
+
+fn failWithCleanup : String -> Never ! [TranslationError] with { @platform.FileSystem }
+fn failWithCleanup keyDir =
+  let _ = cleanupKeyDir keyDir
+  raise (serverUnavailable ())
+
+pub fn startServerWith :
+  String ->
+  @config.LocalConfig ->
+  String ->
+  Array (String, String) ->
+  Int ->
+  ServerInstance ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Ffi, Async, Clock, Mut }
+pub fn startServerWith modelPath cfg executable minimalEnv startupTimeoutMs =
+  if isMultipartGguf modelPath then
+    raise (TranslationError {
+      code = InvalidConfig,
+      message = "Use a single merged GGUF file. Multipart model integrity is not configured."
+    })
+  else if not (isAllowedExecutable executable) then
+    raise (serverUnavailable ())
+  else
+    let tmpRoot = findTmpRoot minimalEnv
+    let keyDir =
+      @platform.FileSystem.makeTempDir tmpRoot "glossshift-server-"
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> raise (serverUnavailable ())
+    let key =
+      @crypto.osRandomHex 32
+        |> catch | @crypto.CryptoError { kind = _, message = _ } -> failWithCleanup keyDir
+    let keyFile = @platform.pathJoin keyDir "auth"
+    let _ =
+      @platform.FileSystem.writeFileExclusive keyFile (key ++ "\n") 384
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> failWithCleanup keyDir
+    let opts = @platform.ProcessSpawnOptions {
+      cwd = None,
+      env = minimalEnv,
+      inheritEnv = false
+    }
+    let proc =
+      @platform.Process.spawnPiped executable (serverArgs modelPath keyFile cfg.contextSize) opts
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> failWithCleanup keyDir
+    let readyRef = @ref.new 0
+    let outDone = @deferred.make ()
+    let errDone = @deferred.make ()
+    let tailCell = @queue.bounded 1
+    let _ = @queue.offer tailCell ""
+    let originCell = @queue.bounded 1
+    let _ = @queue.offer originCell None
+    let _ = @fiber.fork (\() -> runPipeMonitor proc false tailCell originCell outDone)
+    let _ = @fiber.fork (\() -> runPipeMonitor proc true tailCell originCell errDone)
+    let inst = ServerInstance {
+      server = LocalServer { origin = "", key = key },
+      proc = proc,
+      keyDir = keyDir,
+      outDone = outDone,
+      errDone = errDone
+    }
+    @scope.ensuring
+      (\() ->
+        let deadline = @clock.nowMs () + startupTimeoutMs
+        let srv = waitForServerLoop proc key originCell deadline
+        let _ = validateServer srv cfg
+        let _ = @ref.set readyRef 1
+        ServerInstance {
+          server = srv,
+          proc = proc,
+          keyDir = keyDir,
+          outDone = outDone,
+          errDone = errDone
+        })
+      (\() ->
+        if @ref.get readyRef == 0 then
+          stopServerInstance inst
+        else ())

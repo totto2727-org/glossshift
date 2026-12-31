@@ -1,0 +1,9 @@
+-- In-process Swift 6 foreign binding for GlossShift Accessibility selection capture.
+
+foreign swift "swift/GlossShiftSelection.swift" "gs02_axCaptureSelectionJson" fn gs02AxCaptureSelectionJson : Unit -> String with { Ffi }
+
+pub fn captureSelectionInProcess : Unit -> Result String String with { Ffi }
+pub fn captureSelectionInProcess () =
+  match @selection.parseSelectionJson (gs02AxCaptureSelectionJson ()) with
+    | Ok text -> Ok text
+    | Err err -> Err (@selection.toErrorInfo err).message

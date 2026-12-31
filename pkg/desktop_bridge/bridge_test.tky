@@ -1,0 +1,223 @@
+-- Blackbox tests for pure desktop CLI argument parsing and bridge JSON codecs.
+
+test "parseDesktopArgs handles desktop flags, LaunchServices psn arg, and autostart" =
+  let _ =
+    match @desktop_bridge.parseDesktopArgs [] None with
+      | @desktop_bridge.LaunchDesktop false -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs [] (Some "1") with
+      | @desktop_bridge.LaunchDesktop true -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["-psn_0_12345"] None with
+      | @desktop_bridge.LaunchDesktop false -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["--background"] None with
+      | @desktop_bridge.LaunchDesktop true -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["--help"] None with
+      | @desktop_bridge.ShowHelp -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["-V"] None with
+      | @desktop_bridge.ShowVersion -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["--self-check"] None with
+      | @desktop_bridge.RunSelfCheck -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["--permission-check"] None with
+      | @desktop_bridge.RunPermissionCheck -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @desktop_bridge.parseDesktopArgs ["autostart", "status"] None with
+      | @desktop_bridge.RunAutostart rest -> @test.assertEq rest ["status"]
+      | _ -> @test.assertTrue false
+  match @desktop_bridge.parseDesktopArgs ["--bogus"] None with
+    | @desktop_bridge.CliError _ 2 -> @test.assertTrue true
+    | _ -> @test.assertTrue false
+
+test "initialStatusMessage reflects permission and config creation state" =
+  let _ = @test.assertEq (@desktop_bridge.initialStatusMessage false false) "Enable Accessibility access for GlossShift in System Settings."
+  let _ = @test.assertEq (@desktop_bridge.initialStatusMessage false true) "Enable Accessibility access for GlossShift in System Settings."
+  let _ = @test.assertEq (@desktop_bridge.initialStatusMessage true true) "Created application configuration"
+  let _ = @test.assertEq (@desktop_bridge.initialStatusMessage true false) "Ready"
+  let deniedMsg =
+    @desktop_bridge.initialStatusMessage (@platform.isPermissionGranted (@platform.SystemPermissions.check @platform.Accessibility)) false
+      |> Effect.provide @platform.DeniedSystemPermissions
+  let grantedMsg =
+    @desktop_bridge.initialStatusMessage (@platform.isPermissionGranted (@platform.SystemPermissions.check @platform.Accessibility)) false
+      |> Effect.provide @platform.GrantedSystemPermissions
+  let _ = @test.assertEq deniedMsg "Enable Accessibility access for GlossShift in System Settings."
+  @test.assertEq grantedMsg "Ready"
+
+test "buildPanelSnapshot, buildAppConfig, buildAppMenuItems, and buildTrayConfig build live AppKit specs" =
+  let st = @desktop_domain.PopupState {
+    phase = @desktop_domain.Error,
+    mode = @desktop_domain.Plain,
+    sourceText = "Hello",
+    output = "Failure",
+    status = "Action required"
+  }
+  let snapJson = @ui_desktop.encodePanelSnapshotJson (@desktop_bridge.buildPanelSnapshot st)
+  let _ = @test.assertTrue (@str.contains snapJson "\"title\":\"GlossShift\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"toggleId\":\"plain_mode\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"toggleOn\":true")
+  let _ = @test.assertTrue (@str.contains snapJson "\"isError\":true")
+  let _ = @test.assertTrue (@str.contains snapJson "\"mode\":\"plain\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"copyButtonId\":\"copy_source\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"copyButtonId\":\"copy_translation\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"id\":\"cancel\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"id\":\"hide\"")
+  let _ = @test.assertTrue (@str.contains snapJson "\"id\":\"quit\"")
+
+  let settings = @config.DesktopSettings {
+    shortcuts = [@config.ShortcutConfig { keys = "Ctrl+Super+KeyJ", targetLanguage = "Japanese" }],
+    window = @config.WindowConfig { width = 560.0, height = 360.0, minWidth = 320.0, minHeight = 180.0 }
+  }
+  let bgJson = @ui_desktop.encodeLiveAppConfigJson (@desktop_bridge.buildAppConfig settings true)
+  let _ = @test.assertTrue (@str.contains bgJson "\"backgroundLaunch\":true")
+  let _ = @test.assertTrue (@str.contains bgJson "\"defaultVisible\":false")
+  let _ = @test.assertTrue (@str.contains bgJson "\"hideOnClose\":true")
+  let _ = @test.assertTrue (@str.contains bgJson "\"width\":560")
+  let fgJson = @ui_desktop.encodeLiveAppConfigJson (@desktop_bridge.buildAppConfig settings false)
+  let _ = @test.assertTrue (@str.contains fgJson "\"backgroundLaunch\":false")
+  let _ = @test.assertTrue (@str.contains fgJson "\"defaultVisible\":true")
+
+  let menuItems = @desktop_bridge.buildAppMenuItems ()
+  let menuJson = @ui_desktop.encodeMenuItemsJson menuItems
+  let _ = @test.assertEq (@array.len menuItems) 5
+  let _ = @test.assertTrue (@str.contains menuJson "\"id\":\"copy_translation\"")
+  let _ = @test.assertTrue (@str.contains menuJson "\"id\":\"copy_source\"")
+  let _ = @test.assertTrue (@str.contains menuJson "\"id\":\"close_window\"")
+  let _ = @test.assertTrue (@str.contains menuJson "\"isSeparator\":true")
+  let _ = @test.assertTrue (@str.contains menuJson "\"id\":\"quit\"")
+
+  let trayJson = @ui_desktop.encodeTrayConfigJson (@desktop_bridge.buildTrayConfig (Some "/tmp/tray-icon.svg"))
+  let _ = @test.assertTrue (@str.contains trayJson "\"iconPath\":\"/tmp/tray-icon.svg\"")
+  let _ = @test.assertTrue (@str.contains trayJson "\"isTemplate\":true")
+  @test.assertTrue (@str.contains trayJson "\"id\":\"quit\"")
+
+test "buildShortcutPlan normalizes shortcuts, rejects duplicates, and supports target lookup" =
+  let items = [
+    @config.ShortcutConfig { keys = "Ctrl+Super+KeyJ", targetLanguage = "Japanese" },
+    @config.ShortcutConfig { keys = "Alt+Digit2", targetLanguage = "English" }
+  ]
+  match @desktop_bridge.buildShortcutPlan items with
+    | Err msg -> @test.assertEq msg ""
+    | Ok plan ->
+      let _ = @test.assertEq (@ui_desktop.encodeHotkeysJson plan.hotkeys) "[{\"id\":\"shortcut-0\",\"shortcut\":\"cmd+ctrl+j\"},{\"id\":\"shortcut-1\",\"shortcut\":\"alt+2\"}]"
+      let _ = @test.assertEq (@desktop_bridge.lookupShortcutTarget plan.entries "shortcut-0") (Some "Japanese")
+      let _ = @test.assertEq (@desktop_bridge.lookupShortcutTarget plan.entries "shortcut-1") (Some "English")
+      @test.assertEq (@desktop_bridge.lookupShortcutTarget plan.entries "missing") None
+  let dup = [
+    @config.ShortcutConfig { keys = "Ctrl+Super+KeyJ", targetLanguage = "Japanese" },
+    @config.ShortcutConfig { keys = "Command+Control+j", targetLanguage = "English" }
+  ]
+  match @desktop_bridge.buildShortcutPlan dup with
+    | Ok _ -> @test.assertTrue false
+    | Err _ -> @test.assertTrue true
+
+layer RequestGrantsPermissions : @platform.SystemPermissions = {
+  check = \_ -> @platform.Denied,
+  request = \_ -> @platform.Granted
+}
+
+layer CheckGrantsRequestDeniesPermissions : @platform.SystemPermissions = {
+  check = \_ -> @platform.Granted,
+  request = \_ -> @platform.Denied
+}
+
+test "parseBundleRuntimeJson decodes valid optional fields, ignores extras, and rejects invalid shapes" =
+  let _ =
+    match @desktop_bridge.parseBundleRuntimeJson "{\"llamaServer\":\"/nix/store/a/bin/llama-server\",\"sslCertFile\":\"/nix/store/b/ca-bundle.crt\"}" with
+      | Err msg -> @test.assertEq msg ""
+      | Ok cfg ->
+        let _ = @test.assertEq cfg.llamaServer (Some "/nix/store/a/bin/llama-server")
+        @test.assertEq cfg.sslCertFile (Some "/nix/store/b/ca-bundle.crt")
+  let _ =
+    match @desktop_bridge.parseBundleRuntimeJson "{\"llamaServer\":\"/nix/store/a/bin/llama-server\",\"extra\":123}" with
+      | Err msg -> @test.assertEq msg ""
+      | Ok cfg ->
+        let _ = @test.assertEq cfg.llamaServer (Some "/nix/store/a/bin/llama-server")
+        @test.assertEq cfg.sslCertFile None
+  let _ =
+    match @desktop_bridge.parseBundleRuntimeJson "{\"sslCertFile\":\"/nix/store/b/ca-bundle.crt\"}" with
+      | Err msg -> @test.assertEq msg ""
+      | Ok cfg ->
+        let _ = @test.assertEq cfg.llamaServer None
+        @test.assertEq cfg.sslCertFile (Some "/nix/store/b/ca-bundle.crt")
+  let _ =
+    match @desktop_bridge.parseBundleRuntimeJson "{}" with
+      | Err msg -> @test.assertEq msg ""
+      | Ok cfg ->
+        let _ = @test.assertEq cfg.llamaServer None
+        @test.assertEq cfg.sslCertFile None
+  let _ =
+    match @desktop_bridge.parseBundleRuntimeJson "{\"llamaServer\":null,\"sslCertFile\":\"\"}" with
+      | Err msg -> @test.assertEq msg ""
+      | Ok cfg ->
+        let _ = @test.assertEq cfg.llamaServer None
+        @test.assertEq cfg.sslCertFile None
+  let badInputs = [
+    "{not json",
+    "[]",
+    "\"str\"",
+    "{\"llamaServer\":123}",
+    "{\"sslCertFile\":true}"
+  ]
+  @array.fold (\_ raw ->
+    match @desktop_bridge.parseBundleRuntimeJson raw with
+      | Ok _ -> @test.assertTrue false
+      | Err _ -> @test.assertTrue true) () badInputs
+
+test "resolveDesktopRuntime applies env over bundle over default precedence" =
+  let fallback = @desktop_bridge.resolveDesktopRuntime None None None
+  let _ = @test.assertEq fallback.executable "llama-server"
+  let _ = @test.assertEq fallback.sslCertFile None
+
+  let bundled = Some (@desktop_bridge.BundleRuntimeConfig {
+    llamaServer = Some "/nix/store/llama/bin/llama-server",
+    sslCertFile = Some "/nix/store/ca/etc/ssl/certs/ca-bundle.crt"
+  })
+  let fromBundle = @desktop_bridge.resolveDesktopRuntime bundled None None
+  let _ = @test.assertEq fromBundle.executable "/nix/store/llama/bin/llama-server"
+  let _ = @test.assertEq fromBundle.sslCertFile (Some "/nix/store/ca/etc/ssl/certs/ca-bundle.crt")
+
+  let emptyEnv = @desktop_bridge.resolveDesktopRuntime bundled (Some "") (Some "")
+  let _ = @test.assertEq emptyEnv.executable "/nix/store/llama/bin/llama-server"
+  let _ = @test.assertEq emptyEnv.sslCertFile (Some "/nix/store/ca/etc/ssl/certs/ca-bundle.crt")
+
+  let partialEnv = @desktop_bridge.resolveDesktopRuntime bundled (Some "/custom/llama-server") None
+  let _ = @test.assertEq partialEnv.executable "/custom/llama-server"
+  let _ = @test.assertEq partialEnv.sslCertFile (Some "/nix/store/ca/etc/ssl/certs/ca-bundle.crt")
+
+  let fullEnv = @desktop_bridge.resolveDesktopRuntime bundled (Some "/custom/llama-server") (Some "/custom/ca.pem")
+  let _ = @test.assertEq fullEnv.executable "/custom/llama-server"
+  let _ = @test.assertEq fullEnv.sslCertFile (Some "/custom/ca.pem")
+
+  let envOnly = @desktop_bridge.resolveDesktopRuntime None (Some "/env/llama-server") (Some "/env/ca.pem")
+  let _ = @test.assertEq envOnly.executable "/env/llama-server"
+  @test.assertEq envOnly.sslCertFile (Some "/env/ca.pem")
+
+test "ensureDesktopAccessibility prompts only on untrusted foreground launches" =
+  let fgGranted =
+    @desktop_bridge.ensureDesktopAccessibility false
+      |> Effect.provide RequestGrantsPermissions
+  let _ = @test.assertTrue fgGranted
+  let bgSkipped =
+    @desktop_bridge.ensureDesktopAccessibility true
+      |> Effect.provide RequestGrantsPermissions
+  let _ = @test.assertEq bgSkipped false
+  let denied =
+    @desktop_bridge.ensureDesktopAccessibility false
+      |> Effect.provide @platform.DeniedSystemPermissions
+  let _ = @test.assertEq denied false
+  let alreadyTrusted =
+    @desktop_bridge.ensureDesktopAccessibility false
+      |> Effect.provide CheckGrantsRequestDeniesPermissions
+  @test.assertTrue alreadyTrusted

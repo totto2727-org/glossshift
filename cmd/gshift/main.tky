@@ -1,0 +1,14 @@
+-- Standalone pure-native gshift CLI entrypoint (zero Swift/AppKit/UI/Node deps).
+
+pub fn main () =
+  let args = @env.args ()
+  let cwd =
+    @fs.cwd ()
+      |> catch | IoError { message = _ } -> "."
+  let platformLayer =
+    @platform_native.NativeFileSystem
+      |> Layer.provideMerge @platform_native.NativeProcess
+  let exitCode =
+    runCli args cwd
+      |> Effect.provide platformLayer
+  if exitCode != 0 then @sys.exit exitCode else ()

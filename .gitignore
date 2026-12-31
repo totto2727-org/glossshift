@@ -1,0 +1,9 @@
+/target
+/tmp/
+.DS_Store
+.omo/
+.direnv/
+**/_build/
+.tky-cache/
+/result
+/result-*

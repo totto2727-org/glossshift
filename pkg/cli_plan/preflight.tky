@@ -1,0 +1,148 @@
+-- Pure preflight collision, symlink, overwrite, and mode-inheritance checks.
+
+pub(all) type FileKind =
+  | Regular
+  | Directory
+  | Symlink
+  | Other
+
+pub(all) record FileEntry {
+  kind : FileKind,
+  dev : Int,
+  ino : Int,
+  mode : Int
+}
+
+pub(all) record PreflightSnapshot {
+  realDirs : Map String String,
+  statsFollow : Map String FileEntry,
+  statsNoFollow : Map String FileEntry
+}
+
+fn canonicalName : String -> PreflightSnapshot -> String
+fn canonicalName file snap =
+  let dir = @platform.pathDirname file
+  let base = @platform.pathBasename file
+  let realDir =
+    match @map.getOpt snap.realDirs dir with
+      | Some rd -> rd
+      | None -> dir
+  @std_str.toLowerAscii (@platform.pathJoin realDir base)
+
+pub fn entryIdentity : String -> Option FileEntry -> String
+pub fn entryIdentity name info =
+  match info with
+    | None -> "path:" ++ name
+    | Some entry ->
+      if entry.ino == 0 then "path:" ++ name
+      else "inode:" ++ @int.toString entry.dev ++ ":" ++ @int.toString entry.ino
+
+fn checkInputsLoop : Array String -> PreflightSnapshot -> Int -> Result Unit String
+fn checkInputsLoop files snap i =
+  match @array.get files i with
+    | None -> Ok ()
+    | Some file ->
+      match @map.getOpt snap.statsFollow file with
+        | None -> Err ("input file '" ++ file ++ "' could not be read")
+        | Some entry ->
+          match entry.kind with
+            | Regular -> checkInputsLoop files snap (i + 1)
+            | _ -> Err ("input file '" ++ file ++ "' is not a regular file")
+
+fn indexInputs : Array String -> PreflightSnapshot -> (Set String, Set String)
+fn indexInputs files snap =
+  @array.fold (\acc file ->
+    let (names, ids) = acc
+    let name = canonicalName file snap
+    let key = entryIdentity name (@map.getOpt snap.statsFollow file)
+    (@set.add names name, @set.add ids key)) (@set.empty (), @set.empty ()) files
+
+fn checkDestinationsLoop :
+  Array PlannedFile -> PreflightSnapshot -> Bool -> Set String -> Set String -> Int -> Set String -> Set String -> Result Unit String
+fn checkDestinationsLoop plan snap force inputNames inputIds i seenNames seenIds =
+  match @array.get plan i with
+    | None -> Ok ()
+    | Some entry ->
+      match entry.output with
+        | None ->
+          checkDestinationsLoop plan snap force inputNames inputIds (i + 1) seenNames seenIds
+        | Some output ->
+          let name = canonicalName output snap
+          if @set.has inputNames name then
+            Err ("output file '" ++ output ++ "' is also an input file")
+          else
+            let infoOpt = @map.getOpt snap.statsNoFollow output
+            let isSymlink =
+              match infoOpt with
+                | Some info ->
+                  match info.kind with
+                    | Symlink -> true
+                    | _ -> false
+                | None -> false
+            if isSymlink && not force then
+              Err ("output path '" ++ output ++ "' is a symbolic link")
+            else
+              let key = entryIdentity name (if isSymlink then None else infoOpt)
+              if @set.has inputIds key then
+                Err ("output file '" ++ output ++ "' is also an input file")
+              else if @set.has seenNames name || @set.has seenIds key then
+                Err ("multiple inputs resolve to the same output file '" ++ output ++ "'")
+              else
+                checkDestinationsLoop
+                  plan
+                  snap
+                  force
+                  inputNames
+                  inputIds
+                  (i + 1)
+                  (@set.add seenNames name)
+                  (@set.add seenIds key)
+
+fn checkOverwriteLoop : Array PlannedFile -> PreflightSnapshot -> Int -> Result Unit String
+fn checkOverwriteLoop plan snap i =
+  match @array.get plan i with
+    | None -> Ok ()
+    | Some entry ->
+      match entry.output with
+        | None -> checkOverwriteLoop plan snap (i + 1)
+        | Some output ->
+          match @map.getOpt snap.statsNoFollow output with
+            | Some _ -> Err ("output file '" ++ output ++ "' already exists; pass --force to overwrite it")
+            | None ->
+              match @map.getOpt snap.statsFollow output with
+                | Some _ -> Err ("output file '" ++ output ++ "' already exists; pass --force to overwrite it")
+                | None -> checkOverwriteLoop plan snap (i + 1)
+
+pub fn preflight : BatchOptions -> PreflightSnapshot -> Result (Array PlannedFile) String
+pub fn preflight options snap =
+  match checkInputsLoop options.files snap 0 with
+    | Err msg -> Err msg
+    | Ok _ ->
+      match planBatch options with
+        | Err msg -> Err msg
+        | Ok plan ->
+          let (inputNames, inputIds) = indexInputs options.files snap
+          let force =
+            match options.output with
+              | SiblingFiles f -> f
+              | Stdout _ -> false
+          match checkDestinationsLoop plan snap force inputNames inputIds 0 (@set.empty ()) (@set.empty ()) with
+            | Err msg -> Err msg
+            | Ok _ ->
+              -- Collision and symlink errors precede overwrite errors.
+              match options.output with
+                | SiblingFiles false ->
+                  match checkOverwriteLoop plan snap 0 with
+                    | Err msg -> Err msg
+                    | Ok _ -> Ok plan
+                | _ -> Ok plan
+
+pub fn inheritMode : Option FileEntry -> Int
+pub fn inheritMode existing =
+  match existing with
+    | Some entry ->
+      match entry.kind with
+        | Regular ->
+          if entry.mode < 0 then 420 else entry.mode % 512
+        | _ -> 420
+    | None -> 420

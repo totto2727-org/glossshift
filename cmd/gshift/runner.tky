@@ -1,0 +1,310 @@
+-- Standalone pure-native gshift CLI runner.
+
+error RunnerError {
+  message : String
+}
+
+fn failRunner : String -> Never ! [RunnerError]
+fn failRunner msg =
+  raise (RunnerError { message = msg })
+
+fn toCliFileKind : @platform.FileKind -> @cli_plan.FileKind
+fn toCliFileKind kind =
+  match kind with
+    | @platform.RegularFile -> @cli_plan.Regular
+    | @platform.Directory -> @cli_plan.Directory
+    | @platform.Symlink -> @cli_plan.Symlink
+    | @platform.OtherFile -> @cli_plan.Other
+
+fn toCliFileEntry : @platform.FileStat -> @cli_plan.FileEntry
+fn toCliFileEntry st =
+  @cli_plan.FileEntry {
+    kind = toCliFileKind st.kind,
+    dev = st.dev,
+    ino = st.ino,
+    mode = st.mode % 512
+  }
+
+fn optionalStat : String -> Bool -> Option @cli_plan.FileEntry ! [RunnerError] with { @platform.FileSystem }
+fn optionalStat path follow =
+  (
+    let st = if follow then @platform.FileSystem.stat path else @platform.FileSystem.lstat path
+    Some (toCliFileEntry st)
+  ) |> catch
+    | @platform.PlatformError { kind, message } ->
+      match kind with
+        | @platform.NotFound -> None
+        | _ -> failRunner message
+
+fn optionalRealPath : String -> Option String ! [RunnerError] with { @platform.FileSystem }
+fn optionalRealPath dir =
+  (Some (@platform.FileSystem.realPath dir))
+    |> catch
+      | @platform.PlatformError { kind, message } ->
+        match kind with
+          | @platform.NotFound -> None
+          | _ -> failRunner message
+
+fn recordPathInfo :
+  String -> @cli_plan.PreflightSnapshot -> @cli_plan.PreflightSnapshot ! [RunnerError] with { @platform.FileSystem }
+fn recordPathInfo file snap =
+  let dir = @platform.pathDirname file
+  let realDirs =
+    match optionalRealPath dir with
+      | Some realDir -> @map.set snap.realDirs dir realDir
+      | None -> snap.realDirs
+  let statsNoFollow =
+    match optionalStat file false with
+      | Some entry -> @map.set snap.statsNoFollow file entry
+      | None -> snap.statsNoFollow
+  let statsFollow =
+    match optionalStat file true with
+      | Some entry -> @map.set snap.statsFollow file entry
+      | None -> snap.statsFollow
+  @cli_plan.PreflightSnapshot {
+    realDirs = realDirs,
+    statsFollow = statsFollow,
+    statsNoFollow = statsNoFollow
+  }
+
+fn recordPlanOutputsLoop :
+  Array @cli_plan.PlannedFile -> Int -> @cli_plan.PreflightSnapshot -> @cli_plan.PreflightSnapshot ! [RunnerError] with { @platform.FileSystem }
+fn recordPlanOutputsLoop plan i snap =
+  match @array.get plan i with
+    | None -> snap
+    | Some p ->
+      let nextSnap =
+        match p.output with
+          | Some dest -> recordPathInfo dest snap
+          | None -> snap
+      recordPlanOutputsLoop plan (i + 1) nextSnap
+
+fn recordInputsLoop :
+  Array String -> Int -> @cli_plan.PreflightSnapshot -> @cli_plan.PreflightSnapshot ! [RunnerError] with { @platform.FileSystem }
+fn recordInputsLoop files i snap =
+  match @array.get files i with
+    | None -> snap
+    | Some f ->
+      recordInputsLoop files (i + 1) (recordPathInfo f snap)
+
+pub fn buildPreflightSnapshot :
+  @cli_plan.BatchOptions -> @cli_plan.PreflightSnapshot ! [RunnerError] with { @platform.FileSystem }
+pub fn buildPreflightSnapshot opts =
+  let plan =
+    match @cli_plan.planBatch opts with
+      | Ok p -> p
+      | Err msg -> failRunner msg
+  let empty = @cli_plan.PreflightSnapshot {
+    realDirs = @map.empty (),
+    statsFollow = @map.empty (),
+    statsNoFollow = @map.empty ()
+  }
+  let withInputs = recordInputsLoop opts.files 0 empty
+  recordPlanOutputsLoop plan 0 withInputs
+
+pub fn readSource : String -> String ! [RunnerError] with { @platform.FileSystem }
+pub fn readSource path =
+  let raw =
+    @platform.FileSystem.readFile path
+      |> catch | @platform.PlatformError { kind = _, message } -> failRunner ("failed to read " ++ path ++ ": " ++ message)
+  if @unicode.isValidUtf8 raw then raw
+  else failRunner ("failed to read " ++ path ++ ": input is not valid UTF-8")
+
+fn pathKey : String -> String ! [RunnerError] with { @platform.FileSystem }
+fn pathKey file =
+  let dir = @platform.pathDirname file
+  let base = @platform.pathBasename file
+  let realDir =
+    @platform.FileSystem.realPath dir
+      |> catch | @platform.PlatformError { kind = _, message } -> failRunner message
+  @std_str.toLowerAscii (@platform.pathJoin realDir base)
+
+fn checkNotInputLoop :
+  String -> String -> String -> Array String -> Int -> Unit ! [RunnerError] with { @platform.FileSystem }
+fn checkNotInputLoop dest destName destId inputs i =
+  match @array.get inputs i with
+    | None -> ()
+    | Some inp ->
+      let inpName = pathKey inp
+      let inpInfo = optionalStat inp true
+      let inpId = @cli_plan.entryIdentity inpName inpInfo
+      if destName == inpName || destId == inpId then
+        failRunner ("output file '" ++ dest ++ "' is also an input file")
+      else
+        checkNotInputLoop dest destName destId inputs (i + 1)
+
+fn checkNotInput :
+  String -> Array String -> Option @cli_plan.FileEntry -> Unit ! [RunnerError] with { @platform.FileSystem }
+fn checkNotInput dest inputs destInfo =
+  let destName = pathKey dest
+  let nonSym =
+    match destInfo with
+      | Some e ->
+        match e.kind with
+          | @cli_plan.Symlink -> None
+          | _ -> Some e
+      | None -> None
+  let destId = @cli_plan.entryIdentity destName nonSym
+  checkNotInputLoop dest destName destId inputs 0
+
+pub fn writeTranslation :
+  String -> Bool -> Array String -> String -> Unit ! [RunnerError] with { @platform.FileSystem, Async, Clock, Mut }
+pub fn writeTranslation destination force inputs translated =
+  let prev = optionalStat destination false
+  let _ = checkNotInput destination inputs prev
+  let mode = @cli_plan.inheritMode prev
+  let dir = @platform.pathDirname destination
+  @platform.makeTempFileScoped dir ".translation-" 384 (\tmp ->
+    let _ = @platform.FileSystem.writeFile tmp translated
+    let _ = @platform.FileSystem.chmod tmp mode
+    let recheck =
+      optionalStat destination false
+        |> catch | RunnerError { message } -> raise (@platform.PlatformError { kind = @platform.InvalidInput, message = message })
+    let _ =
+      checkNotInput destination inputs recheck
+        |> catch | RunnerError { message } -> raise (@platform.PlatformError { kind = @platform.InvalidInput, message = message })
+    if force then
+      @platform.FileSystem.rename tmp destination
+    else
+      @platform.FileSystem.link tmp destination)
+    |> catch | @platform.PlatformError { kind = _, message } -> failRunner message
+
+pub fn resolveStdoutColor : @cli_plan.ColorChoice -> Bool with { Io, Env }
+pub fn resolveStdoutColor choice =
+  let mapped =
+    match choice with
+      | @cli_plan.Auto -> @term.ColorAuto
+      | @cli_plan.Always -> @term.ColorAlways
+      | @cli_plan.Never -> @term.ColorNever
+  @term.resolveColorPolicy (@term.ColorEnv {
+    choice = mapped,
+    isTty = @io.isTty 1,
+    noColor = @env.getOr "NO_COLOR" "",
+    term = @env.getOr "TERM" "",
+    clicolorForce = @env.getOr "CLICOLOR_FORCE" ""
+  })
+
+fn translateOneFile :
+  @inference.TranslationService ->
+  @cli_plan.PlannedFile ->
+  @cli_plan.BatchOptions ->
+  Bool ->
+  Unit ! [RunnerError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+fn translateOneFile svc entry opts colored =
+  let text = readSource entry.input
+  let req = @prompt.TranslationRequest {
+    sourceLanguage = None,
+    targetLanguage = opts.language,
+    text = text
+  }
+  let maxBytes = @cli_plan.maxTranslationBytes ()
+  let sizeCell = @queue.bounded 1
+  let _ = @queue.offer sizeCell 0
+  let outCell = @queue.bounded 1
+  let _ = @queue.offer outCell ""
+  let streamPlain =
+    match opts.output with
+      | @cli_plan.Stdout _ -> not colored
+      | @cli_plan.SiblingFiles _ -> false
+  let _ =
+    @inference.translateStream svc req (@http_native.noCancelToken ()) (\delta ->
+      let cur = @queue.take sizeCell
+      match @cli_plan.boundedCheck cur delta maxBytes with
+        | Err msg ->
+          let _ = @queue.offer sizeCell cur
+          raise (@inference.TranslationError { code = @inference.OutputTooLong, message = msg })
+        | Ok nextBytes ->
+          let _ = @queue.offer sizeCell nextBytes
+          if streamPlain then
+            @io.print delta
+          else
+            let prev = @queue.take outCell
+            let _ = @queue.offer outCell (prev ++ delta)
+            ())
+      |> catch | @inference.TranslationError { code = _, message } -> failRunner ("failed to translate " ++ entry.input ++ ": " ++ message)
+  if streamPlain then ()
+  else
+    let translated = @queue.take outCell
+    match opts.output with
+      | @cli_plan.Stdout _ ->
+        @io.print (@cli_plan.highlightMarkdown translated)
+      | @cli_plan.SiblingFiles force ->
+        match entry.output with
+          | None -> ()
+          | Some dest ->
+            let _ = writeTranslation dest force opts.files translated
+            @io.eprintln ("Written to " ++ dest)
+
+fn translateBatchLoop :
+  @inference.TranslationService ->
+  Array @cli_plan.PlannedFile ->
+  Int ->
+  @cli_plan.BatchOptions ->
+  Bool ->
+  Unit ! [RunnerError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+fn translateBatchLoop svc plan i opts colored =
+  match @array.get plan i with
+    | None -> ()
+    | Some entry ->
+      let _ = translateOneFile svc entry opts colored
+      translateBatchLoop svc plan (i + 1) opts colored
+
+pub fn runCliWithServiceFactory :
+  Array String ->
+  String ->
+  (@cli_plan.BatchOptions -> Array @cli_plan.PlannedFile -> Bool -> Unit ! [RunnerError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut }) ->
+  Int with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut }
+pub fn runCliWithServiceFactory args cwd runTranslate =
+  let res =
+    @cli_plan.parseArgs args (\p ->
+      if @platform.pathIsAbsolute p then p
+      else @platform.pathJoin cwd p)
+  match res with
+    | Err f ->
+      let _ = @io.eprintln ("gshift failed: " ++ f.message)
+      f.exitCode
+    | Ok @cli_plan.ShowHelp ->
+      let _ = @io.print (@cli_plan.helpText ())
+      0
+    | Ok @cli_plan.ShowVersion ->
+      let _ = @io.print (@cli_plan.versionText ())
+      0
+    | Ok (@cli_plan.RunAutostart subArgs) ->
+      (
+        let _ = @io.println (@autostart.runAutostart subArgs)
+        0
+      ) |> catch
+        | @autostart.AutostartError { message } ->
+          let _ = @io.eprintln ("gshift failed: " ++ message)
+          1
+    | Ok (@cli_plan.RunTranslate opts) ->
+      (
+        let snap = buildPreflightSnapshot opts
+        let plan =
+          match @cli_plan.preflight opts snap with
+            | Ok p -> p
+            | Err msg -> failRunner msg
+        let colored =
+          match opts.output with
+            | @cli_plan.Stdout choice -> resolveStdoutColor choice
+            | @cli_plan.SiblingFiles _ -> false
+        let _ = runTranslate opts plan colored
+        0
+      ) |> catch
+        | RunnerError { message } ->
+          let _ = @io.eprintln ("gshift failed: " ++ message)
+          1
+
+pub fn runCli :
+  Array String ->
+  String ->
+  Int with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut }
+pub fn runCli args cwd =
+  runCliWithServiceFactory args cwd (\opts plan colored ->
+    let cfg =
+      @config.loadLocalConfig ()
+        |> catch | @config.ConfigError { code = _, message } -> failRunner message
+    @inference.withTranslationService cfg (\svc ->
+      translateBatchLoop svc plan 0 opts colored
+        |> catch | RunnerError { message } -> raise (@inference.TranslationError { code = @inference.InferenceFailed, message = message }))
+      |> catch | @inference.TranslationError { code = _, message } -> failRunner message)

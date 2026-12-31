@@ -1,0 +1,17 @@
+is_main false
+import {
+  "totto2727/glossshift/pkg/models"
+  "totto2727/glossshift/pkg/config"
+  "totto2727/glossshift/pkg/prompt"
+  "totto2727/glossshift/pkg/model"
+  "std/crypto"
+  "std/http"
+  "std/http_native"
+  "std/json"
+  "std/platform"
+  "std/regex"
+  "std/url"
+}
+test_import {
+  "std/platform_native"
+}

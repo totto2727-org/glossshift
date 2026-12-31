@@ -1,0 +1,123 @@
+-- Pure Accessibility selection response decoding, validation, and public error mapping.
+
+pub(all) type SelectionErrorCode =
+  | PermissionRequired
+  | SelectionUnavailable
+  | NoSelection
+  | SelectionTooLarge
+  | InvalidResponse
+
+pub error SelectionError {
+  code : SelectionErrorCode,
+  message : String
+}
+
+pub(all) record SelectionErrorInfo {
+  code : SelectionErrorCode,
+  message : String
+}
+
+pub fn toErrorInfo : SelectionError -> SelectionErrorInfo
+pub fn toErrorInfo err =
+  (
+    let _ = raise err
+    SelectionErrorInfo { code = InvalidResponse, message = "" }
+  ) |> catch
+    | SelectionError { code, message } -> SelectionErrorInfo { code = code, message = message }
+
+pub fn maxSelectionBytes : Unit -> Int
+pub fn maxSelectionBytes () = 1048576
+
+pub fn maxResponseBytes : Unit -> Int
+pub fn maxResponseBytes () = 6400000
+
+pub fn failureMessage : String -> String
+pub fn failureMessage code =
+  match code with
+    | "permission-required" -> "Enable Accessibility access for GlossShift in System Settings."
+    | "selection-unavailable" -> "The focused application does not expose selected text."
+    | "no-selection" -> "No text is selected."
+    | "selection-too-large" -> "The selected text is too large."
+    | _ -> "Selection capture failed. Select text again."
+
+fn failureCode : String -> SelectionErrorCode
+fn failureCode code =
+  match code with
+    | "permission-required" -> PermissionRequired
+    | "selection-unavailable" -> SelectionUnavailable
+    | "no-selection" -> NoSelection
+    | "selection-too-large" -> SelectionTooLarge
+    | _ -> InvalidResponse
+
+fn invalidResponse : Unit -> SelectionError
+fn invalidResponse () =
+  SelectionError {
+    code = InvalidResponse,
+    message = "The selection helper returned invalid data."
+  }
+
+fn parseEnvelope : String -> Result @json.JsonValue SelectionError
+fn parseEnvelope raw =
+  if @str.len raw > maxResponseBytes () then
+    Err (invalidResponse ())
+  else
+    match @json.parse raw with
+      | Err _ -> Err (invalidResponse ())
+      | Ok obj ->
+        match @json.getField obj "schemaVersion" with
+          | Some (@json.JInt 1) -> Ok obj
+          | _ -> Err (invalidResponse ())
+
+fn mapErrorEnvelope : @json.JsonValue -> SelectionError
+fn mapErrorEnvelope obj =
+  match @json.getField obj "code" with
+    | Some (@json.JString code) ->
+      SelectionError {
+        code = failureCode code,
+        message = failureMessage code
+      }
+    | _ -> invalidResponse ()
+
+pub fn parsePermissionJson : String -> Result Bool SelectionError
+pub fn parsePermissionJson raw =
+  match parseEnvelope raw with
+    | Err e -> Err e
+    | Ok obj ->
+      match @json.getField obj "kind" with
+        | Some (@json.JString "permission") ->
+          match @json.getField obj "granted" with
+            | Some (@json.JBool granted) -> Ok granted
+            | _ -> Err (invalidResponse ())
+        | Some (@json.JString "error") -> Err (mapErrorEnvelope obj)
+        | _ -> Err (invalidResponse ())
+
+pub fn parseSelectionJson : String -> Result String SelectionError
+pub fn parseSelectionJson raw =
+  match parseEnvelope raw with
+    | Err e -> Err e
+    | Ok obj ->
+      match @json.getField obj "kind" with
+        | Some (@json.JString "selection") ->
+          match @json.getField obj "text" with
+            | Some (@json.JString text) ->
+              if @str.len text > maxSelectionBytes () then
+                Err (SelectionError {
+                  code = SelectionTooLarge,
+                  message = failureMessage "selection-too-large"
+                })
+              else if @unicode.isBlank text then
+                Err (SelectionError {
+                  code = NoSelection,
+                  message = failureMessage "no-selection"
+                })
+              else
+                Ok text
+            | _ -> Err (invalidResponse ())
+        | Some (@json.JString "error") -> Err (mapErrorEnvelope obj)
+        | _ -> Err (invalidResponse ())
+
+pub fn formatPermissionJson : Bool -> String
+pub fn formatPermissionJson granted =
+  "{\"granted\":"
+    ++ (if granted then "true" else "false")
+    ++ ",\"kind\":\"permission\",\"schemaVersion\":1}"

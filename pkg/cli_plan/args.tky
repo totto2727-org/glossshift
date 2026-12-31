@@ -1,0 +1,270 @@
+-- Pure CLI argument model and parser for gshift.
+
+pub(all) type ColorChoice =
+  | Auto
+  | Always
+  | Never
+
+pub(all) type OutputTarget =
+  | SiblingFiles Bool
+  | Stdout ColorChoice
+
+pub(all) record BatchOptions {
+  files : Array String,
+  language : String,
+  output : OutputTarget
+}
+
+pub(all) type Invocation =
+  | ShowHelp
+  | ShowVersion
+  | RunAutostart (Array String)
+  | RunTranslate BatchOptions
+
+pub(all) record CliFailure {
+  exitCode : Int,
+  message : String
+}
+
+pub fn versionText : Unit -> String
+pub fn versionText () = "gshift v0.2.0\n"
+
+pub fn helpText : Unit -> String
+pub fn helpText () =
+  "Usage:\n  gshift [flags] <files...>\n\nFlags:\n  -l, --lang <string>       Target language code, such as ja or en\n  -f, --force               Replace existing translated files\n      --stdout              Write translations to standard output\n      --color <choice>      auto | always | never (requires --stdout)\n  -h, --help                Show help information\n  -V, --version             Show version information\n"
+
+fn failCli : String -> Result a CliFailure
+fn failCli msg =
+  Err (CliFailure { exitCode = 1, message = msg })
+
+fn parseColorChoice : String -> Result ColorChoice CliFailure
+fn parseColorChoice raw =
+  match raw with
+    | "auto" -> Ok Auto
+    | "always" -> Ok Always
+    | "never" -> Ok Never
+    | _ -> failCli ("invalid --color value '" ++ raw ++ "'")
+
+record ParseState {
+  lang : Option String,
+  force : Bool,
+  stdout : Bool,
+  color : Option ColorChoice,
+  files : Array String,
+  endOfFlags : Bool
+}
+
+fn emptyState : Unit -> ParseState
+fn emptyState () =
+  ParseState {
+    lang = None,
+    force = false,
+    stdout = false,
+    color = None,
+    files = [],
+    endOfFlags = false
+  }
+
+fn setLang : ParseState -> String -> Result ParseState CliFailure
+fn setLang st val =
+  match st.lang with
+    | Some _ -> failCli "duplicate flag --lang"
+    | None ->
+      Ok (ParseState {
+        lang = Some val,
+        force = st.force,
+        stdout = st.stdout,
+        color = st.color,
+        files = st.files,
+        endOfFlags = st.endOfFlags
+      })
+
+fn setColor : ParseState -> String -> Result ParseState CliFailure
+fn setColor st raw =
+  match st.color with
+    | Some _ -> failCli "duplicate flag --color"
+    | None ->
+      match parseColorChoice raw with
+        | Err e -> Err e
+        | Ok choice ->
+          Ok (ParseState {
+            lang = st.lang,
+            force = st.force,
+            stdout = st.stdout,
+            color = Some choice,
+            files = st.files,
+            endOfFlags = st.endOfFlags
+          })
+
+fn addFile : ParseState -> String -> ParseState
+fn addFile st file =
+  ParseState {
+    lang = st.lang,
+    force = st.force,
+    stdout = st.stdout,
+    color = st.color,
+    files = @array.push st.files file,
+    endOfFlags = st.endOfFlags
+  }
+
+fn setForce : ParseState -> ParseState
+fn setForce st =
+  ParseState {
+    lang = st.lang,
+    force = true,
+    stdout = st.stdout,
+    color = st.color,
+    files = st.files,
+    endOfFlags = st.endOfFlags
+  }
+
+fn setStdout : ParseState -> ParseState
+fn setStdout st =
+  ParseState {
+    lang = st.lang,
+    force = st.force,
+    stdout = true,
+    color = st.color,
+    files = st.files,
+    endOfFlags = st.endOfFlags
+  }
+
+fn setEndOfFlags : ParseState -> ParseState
+fn setEndOfFlags st =
+  ParseState {
+    lang = st.lang,
+    force = st.force,
+    stdout = st.stdout,
+    color = st.color,
+    files = st.files,
+    endOfFlags = true
+  }
+
+fn parseShortCluster : Array String -> Int -> String -> Int -> Int -> ParseState -> Result (ParseState, Int) CliFailure
+fn parseShortCluster args idx chars ci cn st =
+  if ci >= cn then Ok (st, idx + 1)
+  else
+    let ch = @str.byteAtOr chars ci (-1)
+    if ch == 102 then
+      parseShortCluster args idx chars (ci + 1) cn (setForce st)
+    else if ch == 108 then
+      if ci + 1 < cn then
+        let rest = @str.sliceClamped chars (ci + 1) cn
+        let val = if @str.startsWith rest "=" then @str.sliceClamped rest 1 (@str.len rest) else rest
+        match setLang st val with
+          | Err e -> Err e
+          | Ok nextSt -> Ok (nextSt, idx + 1)
+      else
+        match @array.get args (idx + 1) with
+          | None -> failCli "missing value for -l"
+          | Some val ->
+            match setLang st val with
+              | Err e -> Err e
+              | Ok nextSt -> Ok (nextSt, idx + 2)
+    else
+      failCli ("unknown flag '-" ++ @str.fromByte ch ++ "'")
+
+type ParseOutcome =
+  | OutcomeSpecial Invocation
+  | OutcomeState ParseState
+
+fn parseLoop : Array String -> Int -> ParseState -> Result ParseOutcome CliFailure
+fn parseLoop args i st =
+  match @array.get args i with
+    | None -> Ok (OutcomeState st)
+    | Some tok ->
+      if st.endOfFlags then
+        parseLoop args (i + 1) (addFile st tok)
+      else if tok == "--" then
+        parseLoop args (i + 1) (setEndOfFlags st)
+      else if tok == "--help" || tok == "-h" then
+        Ok (OutcomeSpecial ShowHelp)
+      else if tok == "--version" || tok == "-V" then
+        Ok (OutcomeSpecial ShowVersion)
+      else if tok == "--force" then
+        parseLoop args (i + 1) (setForce st)
+      else if tok == "--stdout" then
+        parseLoop args (i + 1) (setStdout st)
+      else if tok == "--lang" then
+        match @array.get args (i + 1) with
+          | None -> failCli "missing value for --lang"
+          | Some val ->
+            match setLang st val with
+              | Err e -> Err e
+              | Ok nextSt -> parseLoop args (i + 2) nextSt
+      else if @str.startsWith tok "--lang=" then
+        let val = @str.sliceClamped tok 7 (@str.len tok)
+        match setLang st val with
+          | Err e -> Err e
+          | Ok nextSt -> parseLoop args (i + 1) nextSt
+      else if tok == "--color" then
+        match @array.get args (i + 1) with
+          | None -> failCli "missing value for --color"
+          | Some val ->
+            match setColor st val with
+              | Err e -> Err e
+              | Ok nextSt -> parseLoop args (i + 2) nextSt
+      else if @str.startsWith tok "--color=" then
+        let val = @str.sliceClamped tok 8 (@str.len tok)
+        match setColor st val with
+          | Err e -> Err e
+          | Ok nextSt -> parseLoop args (i + 1) nextSt
+      else if @str.startsWith tok "--" then
+        let eqIdx = @str.indexOf tok "="
+        let flagName = if eqIdx >= 0 then @str.sliceClamped tok 0 eqIdx else tok
+        failCli ("unknown flag '" ++ flagName ++ "'")
+      else if @str.startsWith tok "-" && @str.len tok > 1 then
+        let chars = @str.sliceClamped tok 1 (@str.len tok)
+        match parseShortCluster args i chars 0 (@str.len chars) st with
+          | Err e -> Err e
+          | Ok (nextSt, nextI) -> parseLoop args nextI nextSt
+      else
+        parseLoop args (i + 1) (addFile st tok)
+
+fn finalizeParse : ParseState -> (String -> String) -> Result Invocation CliFailure
+fn finalizeParse st resolvePath =
+  if @array.len st.files == 0 then
+    failCli "at least one input file is required"
+  else if st.force && st.stdout then
+    failCli "--force cannot be used with --stdout"
+  else
+    let hasColor =
+      match st.color with
+        | Some _ -> true
+        | None -> false
+    if hasColor && not st.stdout then
+      failCli "--color requires --stdout"
+    else
+      match st.lang with
+        | None -> failCli "missing required flag --lang"
+        | Some rawLang ->
+          match normalizeLanguage rawLang with
+            | Err msg -> failCli msg
+            | Ok normalized ->
+              let resolved = @array.map resolvePath st.files
+              let target =
+                if st.stdout then
+                  let choice =
+                    match st.color with
+                      | Some c -> c
+                      | None -> Auto
+                  Stdout choice
+                else
+                  SiblingFiles st.force
+              Ok (RunTranslate (BatchOptions {
+                files = resolved,
+                language = normalized,
+                output = target
+              }))
+
+pub fn parseArgs : Array String -> (String -> String) -> Result Invocation CliFailure
+pub fn parseArgs args resolvePath =
+  match @array.get args 0 with
+    | None -> Ok ShowHelp
+    | Some "--autostart" ->
+      Ok (RunAutostart (@array.sliceClamped args 1 (@array.len args)))
+    | Some _ ->
+      match parseLoop args 0 (emptyState ()) with
+        | Err e -> Err e
+        | Ok (OutcomeSpecial special) -> Ok special
+        | Ok (OutcomeState st) -> finalizeParse st resolvePath

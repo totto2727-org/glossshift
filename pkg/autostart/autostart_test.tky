@@ -1,0 +1,226 @@
+-- Blackbox tests for LaunchAgent plist validation, bplist00 parsing, and atomic 0600 writes.
+
+fn withTempRoot : (String -> Unit ! [@platform.PlatformError] with { @platform.FileSystem, @platform.CommandExecutor, Async, Clock, Mut, Test }) -> Unit with { Fs, Proc, Ffi, Env, Async, Clock, Mut, Test }
+fn withTempRoot body =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-auto-test-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let _ = body dir
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""
+
+fn createAppBundle : String -> String -> String -> Int -> String ! [@platform.PlatformError] with { @platform.FileSystem }
+fn createAppBundle root bundleId execName execMode =
+  let app = @platform.pathJoin root "GlossShift.app"
+  let contents = @platform.pathJoin app "Contents"
+  let macos = @platform.pathJoin contents "MacOS"
+  let _ = @platform.FileSystem.mkdirAll macos
+  let info =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      ++ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      ++ "<plist version=\"1.0\"><dict>"
+      ++ "<key>CFBundleIdentifier</key><string>" ++ bundleId ++ "</string>"
+      ++ "<key>CFBundleExecutable</key><string>" ++ execName ++ "</string>"
+      ++ "</dict></plist>\n"
+  let _ = @platform.FileSystem.writeFile (@platform.pathJoin contents "Info.plist") info
+  let bin = @platform.pathJoin macos execName
+  let _ = @platform.FileSystem.writeFile bin "#!/bin/sh\n"
+  let _ = @platform.FileSystem.chmod bin execMode
+  app
+
+fn repeatByte : Int -> Int -> String
+fn repeatByte byte count =
+  if count <= 0 then ""
+  else if count == 1 then @str.fromByte byte
+  else
+    let half = repeatByte byte (count / 2)
+    if count % 2 == 0 then half ++ half
+    else half ++ half ++ @str.fromByte byte
+
+fn makeAsciiBplist : Array String -> Array (Int, Int) -> String
+fn makeAsciiBplist strs pairs =
+  -- Build a minimal bplist00 with root dict at index 0 referencing string objects.
+  -- Object 0 = dict(pairs), Objects 1..len(strs) = ASCII strings.
+  let numObjs = 1 + @array.len strs
+  let pairCount = @array.len pairs
+  let keyBytes =
+    @array.fold (\acc kv ->
+      let (k, _v) = kv
+      acc ++ @str.fromByte k) "" pairs
+  let valBytes =
+    @array.fold (\acc kv ->
+      let (_k, v) = kv
+      acc ++ @str.fromByte v) "" pairs
+  let dictObj = @str.fromByte (208 + pairCount) ++ keyBytes ++ valBytes
+  let bodyStart = "bplist00" ++ dictObj
+  let (body, offsets) =
+    @array.fold (\acc s ->
+      let (cur, offs) = acc
+      let nextOff = @str.len cur
+      let encoded = @str.fromByte (80 + @str.len s) ++ s
+      (cur ++ encoded, @array.push offs nextOff)) (bodyStart, [8]) strs
+  let offTablePos = @str.len body
+  let offTable = @array.fold (\acc off -> acc ++ @str.fromByte off) "" offsets
+  let trailer =
+    repeatByte 0 6
+      ++ @str.fromByte 1
+      ++ @str.fromByte 1
+      ++ repeatByte 0 7
+      ++ @str.fromByte numObjs
+      ++ repeatByte 0 14
+      ++ @str.fromByte (offTablePos / 256)
+      ++ @str.fromByte (offTablePos % 256)
+  body ++ offTable ++ trailer
+
+fn expectFail : Result a String -> Unit with { Test }
+fn expectFail res =
+  match res with
+    | Ok _ -> @test.assertTrue false
+    | Err _ -> @test.assertTrue true
+
+test "autostart enable, status, disable manage 0600 LaunchAgent plist without KeepAlive" =
+  withTempRoot (\dir ->
+    let home = @platform.pathJoin dir "home"
+    let xdg = @platform.pathJoin dir "xdg"
+    let _ = @platform.FileSystem.mkdirAll home
+    let app = createAppBundle dir "com.totto2727.glossshift" "GlossShift" 493
+
+    let s0 =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) (Some xdg)))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = @test.assertEq s0 (Ok "Autostart not configured for next login.")
+
+    let en =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", app] (Some home) (Some xdg)))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ =
+      match en with
+        | Err m -> @test.assertEq m ""
+        | Ok msg -> @test.assertTrue (@str.contains msg ("Autostart configured for next login: " ++ app))
+
+    let plistPath = @platform.pathJoin (@platform.pathJoin (@platform.pathJoin home "Library") "LaunchAgents") "com.totto2727.glossshift.plist"
+    let st = @platform.FileSystem.lstat plistPath
+    let _ = @test.assertEq (st.mode % 512) 384
+    let xml = @platform.FileSystem.readFile plistPath
+    let _ = @test.assertTrue (@str.contains xml "AssociatedBundleIdentifiers")
+    let _ = @test.assertTrue (@str.contains xml "Aqua")
+    let _ = @test.assertTrue (@str.contains xml "XDG_CONFIG_HOME")
+    let _ = @test.assertTrue (@str.contains xml "--background")
+    let _ = @test.assertTrue (not (@str.contains xml "KeepAlive"))
+
+    let s1 =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) (Some xdg)))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ =
+      match s1 with
+        | Err m -> @test.assertEq m ""
+        | Ok msg -> @test.assertTrue (@str.contains msg "Configuration only.")
+
+    let dis =
+      (Ok (@autostart.runAutostartWithEnv ["disable"] (Some home) (Some xdg)))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = @test.assertEq dis (Ok "Autostart not configured for next login. Any running application is unchanged.")
+    let s2 =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) (Some xdg)))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    @test.assertEq s2 (Ok "Autostart not configured for next login."))
+
+test "autostart rejects duplicate XML/bplist00 keys, KeepAlive, unsafe dirs, and bad bundles" =
+  withTempRoot (\dir ->
+    let home = @platform.pathJoin dir "home"
+    let agents = @platform.pathJoin (@platform.pathJoin home "Library") "LaunchAgents"
+    let _ = @platform.FileSystem.mkdirAll agents
+    let plistPath = @platform.pathJoin agents "com.totto2727.glossshift.plist"
+
+    -- Duplicate XML key rejected
+    let dupXml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+        ++ "<key>Label</key><string>a</string><key>Label</key><string>b</string></dict></plist>"
+    let _ = @platform.FileSystem.writeFile plistPath dupXml
+    let dupXmlRes =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail dupXmlRes
+
+    -- Duplicate bplist00 key rejected
+    let dupBplist = makeAsciiBplist ["Label", "a", "b"] [(1, 2), (1, 3)]
+    let _ = @platform.FileSystem.writeFile plistPath dupBplist
+    let dupBpRes =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail dupBpRes
+
+    -- Extra KeepAlive key rejected
+    let keepAliveXml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+        ++ "<key>AssociatedBundleIdentifiers</key><array><string>com.totto2727.glossshift</string></array>"
+        ++ "<key>Label</key><string>com.totto2727.glossshift</string>"
+        ++ "<key>LimitLoadToSessionType</key><string>Aqua</string>"
+        ++ "<key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>/Applications/GlossShift.app</string><string>--args</string><string>--background</string></array>"
+        ++ "<key>RunAtLoad</key><true/>"
+        ++ "<key>KeepAlive</key><true/></dict></plist>"
+    let _ = @platform.FileSystem.writeFile plistPath keepAliveXml
+    let kaRes =
+      (Ok (@autostart.runAutostartWithEnv ["status"] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail kaRes
+
+    -- Group/world-writable LaunchAgents rejected
+    let _ = @platform.FileSystem.remove plistPath
+    let _ = @platform.FileSystem.chmod agents 498
+    let app = createAppBundle dir "com.totto2727.glossshift" "GlossShift" 493
+    let badDirRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", app] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail badDirRes
+
+    -- Non-executable binary and wrong CFBundleIdentifier rejected
+    let _ = @platform.FileSystem.chmod agents 448
+    let badIdRoot = @platform.pathJoin dir "bad-id"
+    let _ = @platform.FileSystem.mkdirAll badIdRoot
+    let badIdApp = createAppBundle badIdRoot "com.example.other" "GlossShift" 493
+    let badIdRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", badIdApp] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail badIdRes
+
+    let badExeRoot = @platform.pathJoin dir "bad-exe"
+    let _ = @platform.FileSystem.mkdirAll badExeRoot
+    let badExeApp = createAppBundle badExeRoot "com.totto2727.glossshift" "GlossShift" 420
+    let badExeRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", badExeApp] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail badExeRes
+
+    -- Control char and relative app path rejected
+    let ctrlApp = "/Applications/GlossShift" ++ @str.fromByte 10 ++ ".app"
+    let ctrlRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", ctrlApp] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail ctrlRes
+    let relRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", "GlossShift.app"] (Some home) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    let _ = expectFail relRes
+
+    -- Symlinked LaunchAgents directory rejected
+    let symHome = @platform.pathJoin dir "sym-home"
+    let symLib = @platform.pathJoin symHome "Library"
+    let realAgents = @platform.pathJoin dir "real-agents"
+    let _ = @platform.FileSystem.mkdirAll symLib
+    let _ = @platform.FileSystem.mkdirAll realAgents
+    let rc = @platform.CommandExecutor.run "/bin/ln" ["-s", realAgents, (@platform.pathJoin symLib "LaunchAgents")]
+    let _ = @test.assertEq rc 0
+    let symDirRes =
+      (Ok (@autostart.runAutostartWithEnv ["enable", "--app", app] (Some symHome) None))
+        |> catch | @autostart.AutostartError { message } -> Err message
+    expectFail symDirRes)

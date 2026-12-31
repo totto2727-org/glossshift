@@ -1,0 +1,262 @@
+-- Loopback HTTPS resumable download E2E tests for pkg/model.
+
+fn testCaPem : Unit -> String
+fn testCaPem () =
+  "-----BEGIN CERTIFICATE-----\n"
+    ++ "MIIBkDCCATagAwIBAgIUPf4rEGIBAkZQX/U57/6uZjI5JuYwCgYIKoZIzj0EAwIw\n"
+    ++ "JTEjMCEGA1UEAwwaVHN1a3V5b21pIExvb3BiYWNrIFRlc3QgQ0EwIBcNMjYxMjI1\n"
+    ++ "MTIzNTU5WhgPMjEwMDExMjcxMjM1NTlaMCUxIzAhBgNVBAMMGlRzdWt1eW9taSBM\n"
+    ++ "b29wYmFjayBUZXN0IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEs8UfhRgr\n"
+    ++ "K4/UApIiCWx7b+ISgjLq/LwewIrLgtPSc1YJGmkqfSaDJ8efPlcZYhIXczvH2wal\n"
+    ++ "DlQi4+CImgK1y6NCMEAwHQYDVR0OBBYEFOI3pNx7IgBU3B+0mMU52n11cl1fMA8G\n"
+    ++ "A1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUC\n"
+    ++ "IEUIflQaUbq9bN2lolNqBleSTzN79IOgVPemHAzNaDnxAiEA0FuKXjoXw8i0TFjq\n"
+    ++ "mO33qkulrSjJIfyVFdnIA3AWo2U=\n"
+    ++ "-----END CERTIFICATE-----\n"
+
+fn testLeafCertPem : Unit -> String
+fn testLeafCertPem () =
+  "-----BEGIN CERTIFICATE-----\n"
+    ++ "MIIBnjCCAUOgAwIBAgIUP9PZaZ6mQaGslN5xvPoYq2Hh3rUwCgYIKoZIzj0EAwIw\n"
+    ++ "JTEjMCEGA1UEAwwaVHN1a3V5b21pIExvb3BiYWNrIFRlc3QgQ0EwIBcNMjYxMjI1\n"
+    ++ "MTIzNTU5WhgPMjEwMDExMjcxMjM1NTlaMBQxEjAQBgNVBAMMCTEyNy4wLjAuMTBZ\n"
+    ++ "MBMGByqGSM49AgEGCCqGSM49AwEHA0IABNiMyoHGNwRR7PUg9GZGtiv5upDAEdYR\n"
+    ++ "ByEMfwVTRI33eeWcvkvaQYyi6mJlhjUrLau//BxR01Tbiw39IsboLnOjYDBeMAkG\n"
+    ++ "A1UdEwQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCwG\n"
+    ++ "A1UdEQQlMCOCCWxvY2FsaG9zdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAKBggq\n"
+    ++ "hkjOPQQDAgNJADBGAiEA1xwa9XIjVGHqvY0qQbSGh3nUXDTBibgikmowbHWY9HsC\n"
+    ++ "IQD+j2L6He32S8C3ZVcqf1c4E6MzA3+AkDAzqbQCtAXBrw==\n"
+    ++ "-----END CERTIFICATE-----\n"
+
+fn testLeafKeyPem : Unit -> String
+fn testLeafKeyPem () =
+  "-----BEGIN EC PRIVATE KEY-----\n"
+    ++ "MHcCAQEEIHB2F5pCYOAJMVAaORTHwXZ+K1ZmZF0zDHX5s/FSWNYfoAoGCCqGSM49\n"
+    ++ "AwEHoUQDQgAE2IzKgcY3BFHs9SD0Zka2K/m6kMAR1hEHIQx/BVNEjfd55Zy+S9pB\n"
+    ++ "jKLqYmWGNSstq7/8HFHTVNuLDf0ixugucw==\n"
+    ++ "-----END EC PRIVATE KEY-----\n"
+
+fn mkSrvCfg : Bool -> @http_native.LoopbackServerConfig
+fn mkSrvCfg useTls =
+  let base = @http_native.defaultLoopbackServerConfig ()
+  @http_native.LoopbackServerConfig {
+    bindAddr = "127.0.0.1",
+    port = 0,
+    workers = 1,
+    certPem = if useTls then testLeafCertPem () else "",
+    keyPem = if useTls then testLeafKeyPem () else "",
+    enableH2 = false,
+    maxConcurrentStreams = base.maxConcurrentStreams,
+    maxResetStreamsPerWindow = base.maxResetStreamsPerWindow,
+    resetWindowMs = base.resetWindowMs,
+    maxContinuationFrames = base.maxContinuationFrames,
+    maxHeaderListSize = base.maxHeaderListSize,
+    maxHeaderCount = base.maxHeaderCount,
+    maxDynamicTableSize = base.maxDynamicTableSize,
+    maxDecodedHeaderBytes = base.maxDecodedHeaderBytes
+  }
+
+fn mkDlCfg : Unit -> @http_native.DownloadConfig
+fn mkDlCfg () =
+  @http_native.DownloadConfig {
+    connectTimeoutMs = 5000,
+    idleTimeoutMs = 5000,
+    redirectPolicy = @http_native.RedirectFollow,
+    maxRedirects = 5,
+    maxBytes = 0,
+    httpsOnly = true,
+    acceptEncodingIdentity = true,
+    allowHttp2 = false,
+    caCertPem = testCaPem (),
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = true,
+    poolKey = "gs-model-test",
+    crlPems = [],
+    crlOnlyEndEntity = false
+  }
+
+fn e2eEmptyPoll : Unit -> @http_native.LoopbackPolledRequest
+fn e2eEmptyPoll () =
+  @http_native.LoopbackPolledRequest {
+    hasRequest = false, requestId = 0, method = "", rawPath = "", httpVersion = "",
+    headers = @map.empty (), body = ""
+  }
+
+fn serveLoop : @http_native.LoopbackServerHandle -> Ref -> String -> String -> Ref -> Unit with { Ffi, Mut, Async, Clock }
+fn serveLoop srv stop payload httpTarget hits =
+  if @ref.get stop != 0 then ()
+  else
+    let req =
+      @http_native.pollLoopbackRequest srv 0 0
+        |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> e2eEmptyPoll ()
+    if req.hasRequest then
+      let _ = @ref.inc hits
+      let rangeHdr = @map.getOr req.headers "range" ""
+      let total = @str.len payload
+      let (status, hdrs, body) =
+        if req.rawPath == "/model.gguf" then
+          if rangeHdr == "bytes=5-" then
+            let tail = @str.sliceClamped payload 5 total
+            let cr = "bytes 5-" ++ @int.toString (total - 1) ++ "/" ++ @int.toString total
+            (206, @map.fromArray [("content-range", cr)], tail)
+          else
+            (200, @map.empty (), payload)
+        else if req.rawPath == "/complete416.gguf" then
+          (416, @map.fromArray [("content-range", "bytes */" ++ @int.toString total)], "")
+        else if req.rawPath == "/oversized416.gguf" then
+          if @str.len rangeHdr > 0 then
+            (416, @map.fromArray [("content-range", "bytes */" ++ @int.toString total)], "")
+          else
+            (200, @map.empty (), payload)
+        else if req.rawPath == "/downgrade" then
+          (302, @map.fromArray [("location", httpTarget)], "")
+        else if req.rawPath == "/corrupt.gguf" then
+          (200, @map.empty (), "corrupted-bytes")
+        else
+          (404, @map.empty (), "not found")
+      let _ =
+        @http_native.respondLoopbackRequest srv req.requestId status hdrs body
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+      serveLoop srv stop payload httpTarget hits
+    else
+      let _ = @clock.sleepMs 2
+      serveLoop srv stop payload httpTarget hits
+
+fn e2eModelCodeLabel : @model.ModelErrorCode -> String
+fn e2eModelCodeLabel code =
+  match code with
+    | @model.IntegrityMismatch -> "IntegrityMismatch"
+    | @model.ModelUnavailable -> "ModelUnavailable"
+
+fn e2eEmptyLoopbackSrv : Unit -> @http_native.LoopbackServerHandle
+fn e2eEmptyLoopbackSrv () =
+  @http_native.LoopbackServerHandle { serverHandle = 0, bindAddr = "", port = 0, workers = 0, scheme = "", baseUrl = "" }
+
+fn e2eMkLocalCfg : String -> String -> String -> @config.LocalConfig
+fn e2eMkLocalCfg uri sha cacheDir =
+  @config.LocalConfig {
+    sourceLanguage = "auto",
+    model = @models.ModelSource {
+      prompt = @models.Plamo,
+      sha256 = sha,
+      supportedLanguages = None,
+      uri = uri
+    },
+    cacheDirectory = cacheDir,
+    contextSize = 262144,
+    maxTokens = 262144
+  }
+
+fn e2eWithTempRoot : (String -> Unit ! [@platform.PlatformError] with { @platform.FileSystem, Fs, Ffi, Io, Async, Clock, Mut, Test }) -> Unit with { Fs, Proc, Ffi, Io, Env, Async, Clock, Mut, Test }
+fn e2eWithTempRoot body =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-model-e2e-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let _ = body dir
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""
+
+test "resolveModelWith supports fresh download, resume, 416 recovery, corruption cleanup, offline hit, and downgrade block" =
+  e2eWithTempRoot (\dir ->
+    let payload = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let seedPath = @platform.pathJoin dir "seed.gguf"
+    let _ = @platform.FileSystem.writeFile seedPath payload
+    let digest = @crypto.sha256FileHex seedPath |> catch | @crypto.CryptoError { kind = _, message = _ } -> ""
+    let tlsSrv =
+      @http_native.startLoopbackServer (mkSrvCfg true)
+        |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> e2eEmptyLoopbackSrv ()
+    let httpSrv =
+      @http_native.startLoopbackServer (mkSrvCfg false)
+        |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> e2eEmptyLoopbackSrv ()
+    let stop = @ref.new 0
+    let hits = @ref.new 0
+    let (_, _) =
+      @fiber.zip
+        (\() -> serveLoop tlsSrv stop payload (httpSrv.baseUrl ++ "/model.gguf") hits)
+        (\() ->
+          let dlCfg = mkDlCfg ()
+          let tok = @http_native.noCancelToken ()
+          let noop = \_ -> ()
+
+          -- 1. Fresh download + offline cache hit
+          let cache1 = @platform.pathJoin dir "cache1"
+          let p1 =
+            @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/model.gguf") digest cache1) dlCfg tok noop
+              |> catch | @model.ModelError { code = _, message } -> message
+          let _ = @test.assertEq p1 (@platform.pathJoin cache1 (digest ++ ".gguf"))
+          let hitsAfterFresh = @ref.get hits
+          let p1Again =
+            @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/model.gguf") digest cache1) dlCfg tok noop
+              |> catch | @model.ModelError { code = _, message } -> message
+          let _ = @test.assertEq p1Again p1
+          let _ = @test.assertEq (@ref.get hits) hitsAfterFresh
+
+          -- 2. Resumed download from existing 5-byte .part
+          let cache2 = @platform.pathJoin dir "cache2"
+          let _ = @platform.FileSystem.mkdirAll cache2
+          let target2 = @platform.pathJoin cache2 (digest ++ ".gguf")
+          let _ = @platform.FileSystem.writeFileExclusive (target2 ++ ".part") (@str.sliceClamped payload 0 5) 384
+          let p2 =
+            @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/model.gguf") digest cache2) dlCfg tok noop
+              |> catch | @model.ModelError { code = _, message } -> message
+          let _ = @test.assertEq p2 target2
+          let _ = @test.assertEq (@platform.FileSystem.readFile target2) payload
+
+          -- 3. HTTP 416 with complete partial publishes directly
+          let cache3 = @platform.pathJoin dir "cache3"
+          let _ = @platform.FileSystem.mkdirAll cache3
+          let target3 = @platform.pathJoin cache3 (digest ++ ".gguf")
+          let _ = @platform.FileSystem.writeFileExclusive (target3 ++ ".part") payload 384
+          let p3 =
+            @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/complete416.gguf") digest cache3) dlCfg tok noop
+              |> catch | @model.ModelError { code = _, message } -> message
+          let _ = @test.assertEq p3 target3
+
+          -- 4. HTTP 416 with oversized partial restarts cleanly
+          let cache4 = @platform.pathJoin dir "cache4"
+          let _ = @platform.FileSystem.mkdirAll cache4
+          let target4 = @platform.pathJoin cache4 (digest ++ ".gguf")
+          let _ = @platform.FileSystem.writeFileExclusive (target4 ++ ".part") (payload ++ "extra-junk") 384
+          let p4 =
+            @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/oversized416.gguf") digest cache4) dlCfg tok noop
+              |> catch | @model.ModelError { code = _, message } -> message
+          let _ = @test.assertEq p4 target4
+          let _ = @test.assertEq (@platform.FileSystem.readFile target4) payload
+
+          -- 5. IntegrityMismatch removes damaged partial
+          let cache5 = @platform.pathJoin dir "cache5"
+          let target5 = @platform.pathJoin cache5 (digest ++ ".gguf")
+          let badCode =
+            (
+              let _ = @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/corrupt.gguf") digest cache5) dlCfg tok noop
+              ""
+            ) |> catch | @model.ModelError { code, message = _ } -> e2eModelCodeLabel code
+          let _ = @test.assertEq badCode "IntegrityMismatch"
+          let _ = @test.assertEq (@platform.FileSystem.exists (target5 ++ ".part")) false
+
+          -- 6. HTTPS -> HTTP downgrade redirect rejected
+          let cache6 = @platform.pathJoin dir "cache6"
+          let downCode =
+            (
+              let _ = @model.resolveModelWith (e2eMkLocalCfg (tlsSrv.baseUrl ++ "/downgrade") digest cache6) dlCfg tok noop
+              ""
+            ) |> catch | @model.ModelError { code, message = _ } -> e2eModelCodeLabel code
+          let _ = @test.assertEq downCode "ModelUnavailable"
+          let _ = @ref.set stop 1
+          ())
+    let _ = @http_native.closeLoopbackServer tlsSrv
+    let _ = @http_native.closeLoopbackServer httpSrv
+    ())
