@@ -1,0 +1,96 @@
+-- Unit tests for local file URI GGUF verification.
+
+fn modelCodeLabel : @model.ModelErrorCode -> String
+fn modelCodeLabel code =
+  match code with
+    | @model.IntegrityMismatch -> "IntegrityMismatch"
+    | @model.ModelUnavailable -> "ModelUnavailable"
+    | @model.ModelCancelled -> "ModelCancelled"
+
+fn mkLocalCfg : String -> String -> String -> @config.LocalConfig
+fn mkLocalCfg uri sha cacheDir =
+  @config.LocalConfig {
+    sourceLanguage = "auto",
+    model = @models.ModelSource {
+      prompt = @models.Plamo,
+      sha256 = sha,
+      supportedLanguages = None,
+      uri = uri
+    },
+    cacheDirectory = cacheDir,
+    contextSize = 262144,
+    maxTokens = 262144
+  }
+
+fn withTempRoot : (String -> Unit ! [@platform.PlatformError] with { @platform.FileSystem, Fs, Ffi, Io, Async, Clock, Mut, Test }) -> Unit with { Fs, Proc, Ffi, Io, Env, Async, Clock, Mut, Test }
+fn withTempRoot body =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-model-test-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let _ = body dir
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""
+
+test "resolveModel verifies file URIs and rejects mismatches and missing files" =
+  withTempRoot (\dir ->
+    let filePath = @platform.pathJoin dir "local.gguf"
+    let payload = "glossshift-local-model-bytes"
+    let _ = @platform.FileSystem.writeFile filePath payload
+    let digest = @crypto.sha256FileHex filePath |> catch | @crypto.CryptoError { kind = _, message = _ } -> ""
+    let okRes =
+      (Ok (@model.resolveModel (mkLocalCfg ("file://" ++ filePath) digest dir)))
+        |> catch | @model.ModelError { code = _, message } -> Err message
+    let _ = @test.assertEq okRes (Ok filePath)
+
+    let badDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let mismatch =
+      (
+        let _ = @model.resolveModel (mkLocalCfg ("file://" ++ filePath) badDigest dir)
+        ""
+      ) |> catch | @model.ModelError { code, message = _ } -> modelCodeLabel code
+    let _ = @test.assertEq mismatch "IntegrityMismatch"
+
+    let missing =
+      (
+        let _ = @model.resolveModel (mkLocalCfg ("file://" ++ @platform.pathJoin dir "missing.gguf") digest dir)
+        ""
+      ) |> catch | @model.ModelError { code, message = _ } -> modelCodeLabel code
+    let _ = @test.assertEq missing "ModelUnavailable"
+
+    -- Pre-triggered CancelToken aborts SHA-256 verification immediately with ModelCancelled
+    let tok = @http_native.cancelTokenNew ()
+    let _ = @http_native.cancelTokenTrigger tok
+    let cancelledVerify =
+      (
+        let _ = @model.verifyModelWithCancel filePath digest tok
+        ""
+      ) |> catch | @model.ModelError { code, message = _ } -> modelCodeLabel code
+    let cancelledResolve =
+      (
+        let _ = @model.resolveModelWithProgress (mkLocalCfg ("file://" ++ filePath) digest dir) (@model.defaultDownloadConfig ()) tok (\_ -> ()) (\_ -> ())
+        ""
+      ) |> catch | @model.ModelError { code, message = _ } -> modelCodeLabel code
+    let _ = @http_native.cancelTokenFree tok
+    let _ = @test.assertEq cancelledVerify "ModelCancelled"
+    @test.assertEq cancelledResolve "ModelCancelled")
+
+test "downloadConfigWithSslCertFile overrides sslCertFile only when non-empty" =
+  let base = @model.defaultDownloadConfig ()
+  let unchangedNone = @model.downloadConfigWithSslCertFile None
+  let _ = @test.assertEq unchangedNone.sslCertFile base.sslCertFile
+  let unchangedEmpty = @model.downloadConfigWithSslCertFile (Some "")
+  let _ = @test.assertEq unchangedEmpty.sslCertFile base.sslCertFile
+  let custom = @model.downloadConfigWithSslCertFile (Some "/nix/store/test/ca-bundle.crt")
+  let _ = @test.assertEq custom.sslCertFile "/nix/store/test/ca-bundle.crt"
+  let _ = @test.assertEq custom.connectTimeoutMs 30000
+  let _ = @test.assertTrue custom.httpsOnly
+  @test.assertTrue custom.acceptEncodingIdentity

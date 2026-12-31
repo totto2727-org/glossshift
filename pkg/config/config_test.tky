@@ -1,0 +1,227 @@
+-- Blackbox tests for local.json and config.toml parsing and validation.
+
+fn baseEnv : Unit -> @config.EnvOverrides
+fn baseEnv () =
+  @config.EnvOverrides {
+    explicitConfig = None,
+    selectedModel = None,
+    home = Some "/synthetic/home",
+    xdgCacheHome = None,
+    xdgConfigHome = None
+  }
+
+fn isErrLocal : Result a @config.ConfigError -> Bool
+fn isErrLocal res =
+  match res with
+    | Err _ -> true
+    | Ok _ -> false
+
+fn errMsg : @config.ConfigError -> String
+fn errMsg err =
+  (
+    let _ = raise err
+    ""
+  ) |> catch
+    | @config.ConfigError { code = _, message } -> message
+
+test "local config defaults to pinned 0.8B model and 262144 context" =
+  match @config.resolveLocalConfig (@config.emptyFile ()) (baseEnv ()) with
+    | Err e -> @test.assertEq (errMsg e) ""
+    | Ok cfg ->
+      let def = @models.defaultModel ()
+      let _ = @test.assertEq cfg.model.uri def.uri
+      let _ = @test.assertEq cfg.model.sha256 def.sha256
+      let _ = @test.assertEq cfg.contextSize 262144
+      let _ = @test.assertEq cfg.maxTokens 262144
+      let _ = @test.assertEq cfg.sourceLanguage "auto"
+      let _ = @test.assertEq cfg.cacheDirectory "/synthetic/home/.cache/glossshift/models"
+      @test.assertEq (@config.resolveConfigPath (baseEnv ())) (Some "/synthetic/home/.config/glossshift/local.json")
+
+test "local config supports all presets, env override, and custom GGUF rules" =
+  let ids = [
+    "plamo-3-translate-0.8b",
+    "plamo-3-translate-2b",
+    "plamo-3-translate-8b",
+    "plamo-3-translate-31b"
+  ]
+  let _ = @array.fold (\_ id ->
+    let json = "{\"model\":\"" ++ id ++ "\"}"
+    match @config.parseLocalConfigJson json with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok file ->
+        match @config.resolveLocalConfig file (baseEnv ()) with
+          | Err e -> @test.assertEq (errMsg e) ""
+          | Ok cfg ->
+            let _ = @test.assertEq cfg.contextSize 262144
+            let _ = @test.assertEq cfg.maxTokens 262144
+            let _ = @test.assertEq cfg.model.prompt @models.Plamo
+            let overJson = "{\"model\":\"" ++ id ++ "\",\"contextSize\":262145}"
+            match @config.parseLocalConfigJson overJson with
+              | Err _ -> @test.assertTrue false
+              | Ok overFile -> @test.assertTrue (isErrLocal (@config.resolveLocalConfig overFile (baseEnv ())))
+  ) () ids
+
+  -- Env GLOSSSHIFT_MODEL overrides only the model while keeping cache/context/maxTokens
+  let envWithModel = @config.EnvOverrides {
+    explicitConfig = None,
+    selectedModel = Some "plamo-3-translate-2b",
+    home = Some "/synthetic/home",
+    xdgCacheHome = None,
+    xdgConfigHome = None
+  }
+  let overrideJson = "{\"cacheDirectory\":\"/synthetic/override\",\"contextSize\":32768,\"maxTokens\":8192,\"model\":\"plamo-3-translate-0.8b\"}"
+  let _ =
+    match @config.parseLocalConfigJson overrideJson with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok file ->
+        match @config.resolveLocalConfig file envWithModel with
+          | Err e -> @test.assertEq (errMsg e) ""
+          | Ok cfg ->
+            let _ = @test.assertEq cfg.model.sha256 "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13"
+            let _ = @test.assertEq cfg.cacheDirectory "/synthetic/override"
+            let _ = @test.assertEq cfg.contextSize 32768
+            @test.assertEq cfg.maxTokens 8192
+
+  -- Unknown custom GGUF requires explicit contextSize; uppercase hex normalizes lowercase
+  let customShaUpper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let customShaLower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let missingCtxJson = "{\"model\":{\"prompt\":\"chat\",\"sha256\":\"" ++ customShaUpper ++ "\",\"uri\":\"file:///synthetic/custom.gguf\"}}"
+  let _ =
+    match @config.parseLocalConfigJson missingCtxJson with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok file ->
+        match @config.resolveLocalConfig file (baseEnv ()) with
+          | Ok _ -> @test.assertTrue false
+          | Err e -> @test.assertTrue (@str.contains (errMsg e) "Set contextSize in local.json")
+
+  let validCustomJson = "{\"contextSize\":524288,\"model\":{\"prompt\":\"chat\",\"sha256\":\"" ++ customShaUpper ++ "\",\"uri\":\"file:///synthetic/custom.gguf\"}}"
+  let _ =
+    match @config.parseLocalConfigJson validCustomJson with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok file ->
+        match @config.resolveLocalConfig file (baseEnv ()) with
+          | Err e -> @test.assertEq (errMsg e) ""
+          | Ok cfg ->
+            let _ = @test.assertEq cfg.model.sha256 customShaLower
+            let _ = @test.assertEq cfg.model.prompt @models.Chat
+            let _ = @test.assertEq cfg.contextSize 524288
+            @test.assertEq cfg.maxTokens 524288
+
+  -- Known preset SHA via file: URI retains preset 262144 default
+  let knownFileJson = "{\"model\":{\"prompt\":\"plamo\",\"sha256\":\"70891EC70DC7AB4205745A38307867C2881B99239F20327927633ABFE4BC9EC6\",\"uri\":\"file:///synthetic/known.gguf\"}}"
+  match @config.parseLocalConfigJson knownFileJson with
+    | Err e -> @test.assertEq (errMsg e) ""
+    | Ok file ->
+      match @config.resolveLocalConfig file (baseEnv ()) with
+        | Err e -> @test.assertEq (errMsg e) ""
+        | Ok cfg ->
+          let _ = @test.assertEq cfg.contextSize 262144
+          @test.assertEq cfg.maxTokens 262144
+
+test "local config rejects invalid URIs, credentials, digests, paths, and token bounds" =
+  let badJsons = [
+    "{\"model\":\"plamo-3-translate-32b\"}",
+    "{\"model\":\"unknown\"}",
+    "{\"contextSize\":8192.5}",
+    "{\"cacheDirectory\":\"./relative\"}",
+    "{\"maxTokens\":262145}",
+    "{\"contextSize\":255}",
+    "{\"model\":{\"prompt\":\"chat\",\"sha256\":\"\",\"uri\":\"file:///synthetic/model.gguf\"}}"
+  ]
+  let _ = @array.fold (\_ raw ->
+    let rejected =
+      match @config.parseLocalConfigJson raw with
+        | Err _ -> true
+        | Ok file -> isErrLocal (@config.resolveLocalConfig file (baseEnv ()))
+    @test.assertTrue rejected
+  ) () badJsons
+
+  let def = @models.defaultModel ()
+  let badConfigs = [
+    @config.LocalConfig {
+      sourceLanguage = "auto",
+      model = @models.ModelSource { prompt = def.prompt, sha256 = def.sha256, supportedLanguages = def.supportedLanguages, uri = "ftp://example.invalid/model.gguf" },
+      cacheDirectory = "/tmp/cache",
+      contextSize = 262144,
+      maxTokens = 262144
+    },
+    @config.LocalConfig {
+      sourceLanguage = "auto",
+      model = @models.ModelSource { prompt = def.prompt, sha256 = def.sha256, supportedLanguages = def.supportedLanguages, uri = "https://user:secret@example.invalid/model.gguf" },
+      cacheDirectory = "/tmp/cache",
+      contextSize = 262144,
+      maxTokens = 262144
+    },
+    @config.LocalConfig {
+      sourceLanguage = "auto",
+      model = @models.ModelSource { prompt = def.prompt, sha256 = def.sha256, supportedLanguages = Some ["bad_LANG"], uri = def.uri },
+      cacheDirectory = "/tmp/cache",
+      contextSize = 262144,
+      maxTokens = 262144
+    },
+    @config.LocalConfig {
+      sourceLanguage = "auto",
+      model = def,
+      cacheDirectory = "relative/cache",
+      contextSize = 262144,
+      maxTokens = 262144
+    },
+    @config.LocalConfig {
+      sourceLanguage = "auto",
+      model = def,
+      cacheDirectory = "/tmp/cache",
+      contextSize = 262144,
+      maxTokens = 262145
+    }
+  ]
+  @array.fold (\_ cfg -> @test.assertTrue (isErrLocal (@config.validateLocalConfig cfg))) () badConfigs
+
+test "desktop TOML parses defaults, floats, unknown sections, and rejects invalid configs" =
+  let defToml = @config.defaultToml ()
+  let _ =
+    match @config.parseDesktopConfigToml defToml with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok settings ->
+        let _ = @test.assertEq (@array.len settings.shortcuts) 1
+        match @array.get settings.shortcuts 0 with
+          | None -> @test.assertTrue false
+          | Some sc ->
+            let _ = @test.assertEq sc.keys "Ctrl+Super+KeyJ"
+            let _ = @test.assertEq sc.targetLanguage "Japanese"
+            let _ = @test.assertTrue (settings.window.width == 560.0)
+            let _ = @test.assertTrue (settings.window.height == 360.0)
+            let _ = @test.assertTrue (settings.window.minWidth == 320.0)
+            @test.assertTrue (settings.window.minHeight == 180.0)
+
+  -- Float window dimensions
+  let floatToml = "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 560.5\nheight = 360.25\nmin_width = 320.0\nmin_height = 180.0\n"
+  let _ =
+    match @config.parseDesktopConfigToml floatToml with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok settings ->
+        let _ = @test.assertTrue (settings.window.width == 560.5)
+        @test.assertTrue (settings.window.height == 360.25)
+
+  -- Extra unused section with max i64 passes
+  let extraToml = defToml ++ "\n[unused]\nlegacy_limit = 9223372036854775807\n"
+  let _ =
+    match @config.parseDesktopConfigToml extraToml with
+      | Err e -> @test.assertEq (errMsg e) ""
+      | Ok settings -> @test.assertTrue (settings.window.width == 560.0)
+
+  -- Duplicate keys/tables, unsafe sizes, empty/blank shortcuts rejected
+  let badTomls = [
+    defToml ++ "\nwidth = 700\n",
+    defToml ++ "\n[window]\nwidth = 700\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = nan\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = inf\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = -inf\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 2147483648\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 0\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = -1\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 100\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "shortcuts = []\n[window]\nwidth = 560\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"Ctrl+Super+KeyJ\"\ntarget_language = \"  \"\n\n[window]\nwidth = 560\nheight = 360\nmin_width = 320\nmin_height = 180\n",
+    "[[shortcuts]]\nkeys = \"\"\ntarget_language = \"Japanese\"\n\n[window]\nwidth = 560\nheight = 360\nmin_width = 320\nmin_height = 180\n"
+  ]
+  @array.fold (\_ raw -> @test.assertTrue (isErrLocal (@config.parseDesktopConfigToml raw))) () badTomls

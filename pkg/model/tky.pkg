@@ -1,0 +1,13 @@
+is_main false
+import {
+  "totto2727/glossshift/pkg/models"
+  "totto2727/glossshift/pkg/config"
+  "std/crypto"
+  "std/http_native"
+  "std/platform"
+  "std/str" as @std_str
+  "std/url"
+}
+test_import {
+  "std/platform_native"
+}

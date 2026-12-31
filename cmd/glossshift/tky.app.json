@@ -1,0 +1,22 @@
+{
+  "name": "GlossShift",
+  "bundleId": "com.totto2727.glossshift",
+  "version": "0.2.0",
+  "entry": "main.tky",
+  "targets": ["macos"],
+  "icon": "GlossShift.icns",
+  "window": {
+    "width": 560,
+    "height": 360,
+    "title": "GlossShift"
+  },
+  "assets": ["tray-icon.svg"],
+  "macos": {
+    "activationPolicy": "regular",
+    "minOsVersion": "14.0",
+    "infoPlist": {
+      "CFBundleDevelopmentRegion": "en",
+      "CFBundleInfoDictionaryVersion": "6.0"
+    }
+  }
+}

@@ -1,0 +1,421 @@
+-- Standalone native macOS GlossShift desktop application entrypoint.
+-- Uses std/ui_desktop_macos for AppKit host/permissions and in-process Swift for AX selection capture.
+
+error DesktopInitError {
+  message : String
+}
+
+record SessionData {
+  initStatus : String,
+  sourceLanguage : String,
+  modelSettings : @desktop_domain.ModelSettingsSummary,
+  appConfig : @ui_desktop.LiveAppConfig,
+  trayConfig : @ui_desktop.TrayConfig,
+  shortcuts : Array @desktop_bridge.ShortcutRegistration,
+  hotkeys : Array @ui_desktop.HotkeyRegistration,
+  service : @inference.TranslationService,
+  eventQ : Queue (Option @ui_desktop.DesktopEvent)
+}
+
+capability DesktopSession {
+  initialStatus : Unit -> String,
+  sourceLanguage : Unit -> String,
+  modelSettings : Unit -> @desktop_domain.ModelSettingsSummary,
+  appConfig : Unit -> @ui_desktop.LiveAppConfig,
+  trayConfig : Unit -> @ui_desktop.TrayConfig,
+  shortcuts : Unit -> Array @desktop_bridge.ShortcutRegistration,
+  hotkeys : Unit -> Array @ui_desktop.HotkeyRegistration,
+  translate : @desktop_domain.RequestId -> String -> String -> String -> @desktop_controller.Mailboxes -> Deferred Unit -> Result Bool String,
+  pushEvent : @ui_desktop.DesktopEvent -> Unit,
+  takeEvent : Unit -> Option @ui_desktop.DesktopEvent,
+  closeEvents : Unit -> Unit
+}
+
+fn isAccessibilityGranted : Unit -> Bool with { @platform.SystemPermissions }
+fn isAccessibilityGranted () =
+  @platform.isPermissionGranted (@platform.SystemPermissions.check @platform.Accessibility)
+
+fn resolveTrayIconPath : Unit -> Option String with { @platform.FileSystem, Env, Ffi }
+fn resolveTrayIconPath () =
+  let bundledOpt =
+    match @ui_desktop_macos.resolveBundleResourcePath "tray-icon" "svg" with
+      | Some p -> if @platform.FileSystem.exists p then Some p else None
+      | None -> None
+  match bundledOpt with
+    | Some p -> Some p
+    | None ->
+      let envPath = @env.getOr "GLOSSSHIFT_TRAY_ICON" ""
+      if @str.len envPath > 0 && @platform.FileSystem.exists envPath then Some envPath
+      else None
+
+fn readNonEmptyEnv : String -> Option String with { Env }
+fn readNonEmptyEnv key =
+  let raw = @env.getOr key ""
+  if @str.len raw > 0 then Some raw else None
+
+fn readBgEnv : Unit -> Option String with { Env }
+fn readBgEnv () =
+  readNonEmptyEnv "GLOSSSHIFT_BACKGROUND"
+
+fn loadBundleRuntimeConfig : Unit -> Option @desktop_bridge.BundleRuntimeConfig ! [DesktopInitError] with { @platform.FileSystem, Ffi }
+fn loadBundleRuntimeConfig () =
+  match @ui_desktop_macos.resolveBundleResourcePath "runtime" "json" with
+    | None -> None
+    | Some path ->
+      let rawOpt =
+        (
+          Some (@platform.FileSystem.readFile path)
+        ) |> catch
+          | @platform.PlatformError { kind, message = _ } ->
+            match kind with
+              | @platform.NotFound -> None
+              | _ -> raise (DesktopInitError { message = "Bundled runtime.json could not be read." })
+      match rawOpt with
+        | None -> None
+        | Some raw ->
+          match @desktop_bridge.parseBundleRuntimeJson raw with
+            | Ok cfg -> Some cfg
+            | Err msg -> raise (DesktopInitError { message = msg })
+
+fn mapInferenceStage : @inference.TranslationStage -> @desktop_domain.OperationStage
+fn mapInferenceStage st =
+  match st with
+    | @inference.StageDownloadQueued -> @desktop_domain.StageDownloadQueued
+    | @inference.StageDownloading dl tot -> @desktop_domain.StageDownloading dl tot
+    | @inference.StageVerifyingModel -> @desktop_domain.StageVerifyingModel
+    | @inference.StageLoadingModel -> @desktop_domain.StageLoadingModel
+    | @inference.StagePreprocessing -> @desktop_domain.StagePreprocessing
+    | @inference.StageGenerating -> @desktop_domain.StageGenerating
+
+fn streamTranslate :
+  @inference.TranslationService ->
+  @desktop_domain.RequestId ->
+  String ->
+  String ->
+  String ->
+  @desktop_controller.Mailboxes ->
+  Deferred Unit ->
+  Result Bool String with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+fn streamTranslate svc id srcLang tgtLang text mb cancelSig =
+  let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Started id text)
+  let token = @http_native.cancelTokenNew ()
+  let watchDone = @deferred.make ()
+  let watchStop = @deferred.make ()
+  let _ = @fiber.fork (\() ->
+    @scope.ensuring
+      (\() ->
+        let didCancel =
+          @fiber.race
+            (\() ->
+              let _ = @deferred.await cancelSig
+              true)
+            (\() ->
+              let _ = @deferred.await watchStop
+              false)
+        if didCancel then @http_native.cancelTokenTrigger token else ())
+      (\() ->
+        let _ = @deferred.succeed watchDone ()
+        ()))
+  let req = @prompt.TranslationRequest {
+    sourceLanguage = if @str.len srcLang > 0 then Some srcLang else None,
+    targetLanguage = tgtLang,
+    text = text
+  }
+  @scope.ensuring
+    (\() ->
+      (
+        let _ =
+          @inference.translateStreamWithProgress
+            svc
+            req
+            token
+            (\stage ->
+              @desktop_controller.emitTranslationEvent mb (@desktop_domain.StageChanged id (mapInferenceStage stage)))
+            (\delta ->
+              @desktop_controller.emitTranslationEvent mb (@desktop_domain.Delta id delta))
+        let _ = @desktop_controller.emitTranslationEvent mb (@desktop_domain.Finished id)
+        Ok true
+      ) |> catch
+        | @inference.TranslationError { code, message } ->
+          match code with
+            | @inference.Cancelled -> Ok true
+            | _ -> Err message)
+    (\() ->
+      let _ = @deferred.succeed watchStop ()
+      let _ = @deferred.await watchDone
+      @http_native.cancelTokenFree token)
+
+fn acquireSession : Unit -> SessionData ! [DesktopInitError] with { @platform.FileSystem, @platform.SystemPermissions, Env, Ffi, Async, Clock, Mut }
+fn acquireSession () =
+  let bg =
+    match @desktop_bridge.parseDesktopArgs (@env.args ()) (readBgEnv ()) with
+      | @desktop_bridge.LaunchDesktop flag -> flag
+      | _ -> false
+  let desktopCfg =
+    @config.loadDesktopConfig ()
+      |> catch | @config.ConfigError { code = _, message = _ } -> raise (DesktopInitError { message = "Desktop settings could not be loaded. Check config.toml." })
+  let localCfg =
+    @config.loadLocalConfig ()
+      |> catch | @config.ConfigError { code = _, message = _ } -> raise (DesktopInitError { message = "Local model settings could not be loaded. Check model selection and optional local.json." })
+  let shortcutPlan =
+    match @desktop_bridge.buildShortcutPlan desktopCfg.settings.shortcuts with
+      | Ok plan -> plan
+      | Err msg -> raise (DesktopInitError { message = msg })
+  let granted = @desktop_bridge.ensureDesktopAccessibility bg
+  let initStatus = @desktop_bridge.initialStatusMessage granted desktopCfg.createdFiles
+  let appConfig = @desktop_bridge.buildAppConfig desktopCfg.settings bg
+  let trayConfig = @desktop_bridge.buildTrayConfig (resolveTrayIconPath ())
+  let bundledRuntime = loadBundleRuntimeConfig ()
+  let runtime =
+    @desktop_bridge.resolveDesktopRuntime
+      bundledRuntime
+      (readNonEmptyEnv "GLOSSSHIFT_LLAMA_SERVER")
+      (readNonEmptyEnv "SSL_CERT_FILE")
+  let dlCfg = @model.downloadConfigWithSslCertFile runtime.sslCertFile
+  let svc =
+    @inference.startTranslationServiceWith
+      localCfg
+      runtime.executable
+      (@inference.defaultMinimalEnv ())
+      120000
+      dlCfg
+  SessionData {
+    initStatus = initStatus,
+    sourceLanguage = localCfg.sourceLanguage,
+    modelSettings = @desktop_bridge.buildModelSettingsSummary localCfg,
+    appConfig = appConfig,
+    trayConfig = trayConfig,
+    shortcuts = shortcutPlan.entries,
+    hotkeys = shortcutPlan.hotkeys,
+    service = svc,
+    eventQ = @queue.unbounded ()
+  }
+
+fn releaseSession : SessionData -> Unit with { @platform.FileSystem, @platform.Process, Fs, Async, Clock, Mut }
+fn releaseSession sd =
+  let _ = @queue.offer sd.eventQ None
+  @inference.stopTranslationService sd.service
+
+scoped layer LiveDesktopSession : DesktopSession ! [DesktopInitError] with { @platform.FileSystem, @platform.Process, @platform.SystemPermissions, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut } = {
+  acquire = acquireSession (),
+  release = \sd -> releaseSession sd,
+  make = \sd -> {
+    initialStatus = \() -> sd.initStatus,
+    sourceLanguage = \() -> sd.sourceLanguage,
+    modelSettings = \() -> sd.modelSettings,
+    appConfig = \() -> sd.appConfig,
+    trayConfig = \() -> sd.trayConfig,
+    shortcuts = \() -> sd.shortcuts,
+    hotkeys = \() -> sd.hotkeys,
+    translate = \id srcLang tgtLang text mb cancelSig -> streamTranslate sd.service id srcLang tgtLang text mb cancelSig,
+    pushEvent = \ev ->
+      let _ = @queue.offer sd.eventQ (Some ev)
+      (),
+    takeEvent = \() -> @queue.take sd.eventQ,
+    closeEvents = \() ->
+      let _ = @queue.offer sd.eventQ None
+      ()
+  }
+}
+
+layer LiveDesktopPorts : @desktop_controller.DesktopPorts with { DesktopSession, Ffi } = {
+  initialStatus = \() -> DesktopSession.initialStatus (),
+  sourceLanguage = \() -> DesktopSession.sourceLanguage (),
+  modelSettings = \() -> DesktopSession.modelSettings (),
+  capture = \() -> captureSelectionInProcess (),
+  translate = \id srcLang tgtLang text mb cancelSig -> DesktopSession.translate id srcLang tgtLang text mb cancelSig,
+  cancelHook = \_ -> Ok (),
+  copy = \text -> @clipboard.setText text,
+  reveal = \() ->
+    let _ = @ui_desktop_macos.postRevealWindow ()
+    Ok (),
+  hide = \() ->
+    let _ = @ui_desktop_macos.postHideWindow ()
+    Ok (),
+  quit = \() ->
+    let _ = @ui_desktop_macos.postStopMainLoop ()
+    Ok ()
+}
+
+layer LiveDesktopEventSink : @ui_desktop.DesktopEventSink with { DesktopSession } = {
+  onDesktopEvent = \kind id payload ->
+    match @ui_desktop.decodeDesktopEvent kind id payload with
+      | Some ev -> DesktopSession.pushEvent ev
+      | None -> ()
+}
+
+fn dispatchDesktopEvent :
+  @desktop_controller.PopupController ->
+  Array @desktop_bridge.ShortcutRegistration ->
+  @ui_desktop.DesktopEvent ->
+  Unit with { Ffi, Async, Mut }
+fn dispatchDesktopEvent ctrl shortcuts ev =
+  match ev with
+    | @ui_desktop.EventTrayClicked ->
+      @ui_desktop_macos.postRevealWindow ()
+    | @ui_desktop.EventWindowFocused -> ()
+    | @ui_desktop.EventWindowClosed -> ()
+    | @ui_desktop.EventAppWillTerminate ->
+      @desktop_controller.quit ctrl
+    | @ui_desktop.EventMenuAction id ->
+      match id with
+        | "quit" -> @desktop_controller.quit ctrl
+        | "copy_translation" -> @desktop_controller.copy ctrl @desktop_domain.Translation
+        | "copy_source" -> @desktop_controller.copy ctrl @desktop_domain.Source
+        | "close_window" -> @desktop_controller.hide ctrl
+        | _ ->
+          if id == "shortcut_register_failed" || @str.startsWith id "hotkey_register_failed:" then
+            @desktop_controller.captureFailed ctrl "A translation shortcut could not be registered. Check config.toml and other applications."
+          else ()
+    | @ui_desktop.EventButtonClicked id ->
+      match id with
+        | "quit" -> @desktop_controller.quit ctrl
+        | "hide" -> @desktop_controller.hide ctrl
+        | "cancel" -> @desktop_controller.cancel ctrl
+        | "copy_translation" -> @desktop_controller.copy ctrl @desktop_domain.Translation
+        | "copy_source" -> @desktop_controller.copy ctrl @desktop_domain.Source
+        | _ -> ()
+    | @ui_desktop.EventToggleChanged id isOn ->
+      if id == "plain_mode" then
+        @desktop_controller.setMode ctrl (if isOn then @desktop_domain.Plain else @desktop_domain.Markdown)
+      else ()
+    | @ui_desktop.EventHotkeyTriggered id _ ->
+      match @desktop_bridge.lookupShortcutTarget shortcuts id with
+        | Some targetLang -> @desktop_controller.request ctrl targetLang
+        | None -> ()
+
+fn forwardSnapshotsLoop :
+  @pubsub.Subscription @desktop_domain.PopupState ->
+  Queue (Option @ui_desktop.PanelSnapshot) ->
+  Unit with { Async, Mut }
+fn forwardSnapshotsLoop sub snapQ =
+  match @pubsub.takeOption sub with
+    | None -> ()
+    | Some st ->
+      let _ = @queue.offer snapQ (Some (@desktop_bridge.buildPanelSnapshot st))
+      forwardSnapshotsLoop sub snapQ
+
+fn postSnapshotsLoop :
+  Queue (Option @ui_desktop.PanelSnapshot) ->
+  Unit with { Ffi, Async, Mut }
+fn postSnapshotsLoop snapQ =
+  match @queue.take snapQ with
+    | None -> ()
+    | Some snap ->
+      let _ = @ui_desktop_macos.postPanelSnapshot snap
+      postSnapshotsLoop snapQ
+
+fn eventDispatcherLoop :
+  @desktop_controller.PopupController ->
+  Array @desktop_bridge.ShortcutRegistration ->
+  Unit with { DesktopSession, Ffi, Async, Mut }
+fn eventDispatcherLoop ctrl shortcuts =
+  match DesktopSession.takeEvent () with
+    | None -> ()
+    | Some ev ->
+      let _ = dispatchDesktopEvent ctrl shortcuts ev
+      eventDispatcherLoop ctrl shortcuts
+
+fn runDesktopApp : Unit -> Result Unit String with { DesktopSession, @desktop_controller.DesktopPorts, @ui_desktop.DesktopEventSink, Ffi, Async, Clock, Mut }
+fn runDesktopApp () =
+  let shortcuts = DesktopSession.shortcuts ()
+  let appConfig = DesktopSession.appConfig ()
+  let trayConfig = DesktopSession.trayConfig ()
+  let hotkeys = DesktopSession.hotkeys ()
+  let ctrl = @desktop_controller.startController None
+  let initSnap = @desktop_bridge.buildPanelSnapshot (@desktop_controller.snapshot ctrl)
+  let snapQ = @queue.unbounded ()
+  let forwardDone = @deferred.make ()
+  let _ = @fiber.fork (\() ->
+    @scope.ensuring
+      (\() ->
+        @pubsub.subscribeClock (@desktop_controller.updates ctrl) (\sub ->
+          forwardSnapshotsLoop sub snapQ))
+      (\() ->
+        let _ = @queue.offer snapQ None
+        let _ = @deferred.succeed forwardDone ()
+        ()))
+  let postDone = @deferred.make ()
+  let _ = @fiber.fork (\() ->
+    @scope.ensuring
+      (\() -> postSnapshotsLoop snapQ)
+      (\() ->
+        let _ = @deferred.succeed postDone ()
+        ()))
+  let dispatchDone = @deferred.make ()
+  let _ = @fiber.fork (\() ->
+    @scope.ensuring
+      (\() -> eventDispatcherLoop ctrl shortcuts)
+      (\() ->
+        let _ = @deferred.succeed dispatchDone ()
+        ()))
+  let res = @ui_desktop_macos.runAppKitMainLoop appConfig (@desktop_bridge.buildAppMenuItems ()) (Some trayConfig) hotkeys (Some initSnap)
+  let _ = DesktopSession.closeEvents ()
+  let _ = @deferred.await dispatchDone
+  let _ = @desktop_controller.stopController ctrl
+  let _ = @deferred.await forwardDone
+  let _ = @deferred.await postDone
+  res
+
+fn runDesktop : Unit -> Int with { @platform.FileSystem, @platform.Process, @platform.SystemPermissions, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut }
+fn runDesktop () =
+  let appLayer =
+    LiveDesktopSession
+      |> Layer.provideMerge LiveDesktopPorts
+      |> Layer.provideMerge LiveDesktopEventSink
+  let res =
+    (runDesktopApp () |> Effect.provide appLayer)
+      |> catch | DesktopInitError { message } -> Err message
+  match res with
+    | Ok () -> 0
+    | Err msg ->
+      let _ = @io.eprintln ("glossshift failed: " ++ msg)
+      1
+
+pub fn main () =
+  let rawArgs = @env.args ()
+  let cmd = @desktop_bridge.parseDesktopArgs rawArgs (readBgEnv ())
+  let platformLayer =
+    @platform_native.NativeFileSystem
+      |> Layer.provideMerge @platform_native.NativeProcess
+      |> Layer.provideMerge @ui_desktop_macos.NativeMacosPermissions
+  let exitCode =
+    (
+      match cmd with
+        | @desktop_bridge.ShowHelp ->
+          let _ = @io.print (@desktop_bridge.desktopHelpText ())
+          0
+        | @desktop_bridge.ShowVersion ->
+          let _ = @io.print (@desktop_bridge.desktopVersionText ())
+          0
+        | @desktop_bridge.RunPermissionCheck ->
+          let _ = @io.println (@selection.formatPermissionJson (isAccessibilityGranted ()))
+          0
+        | @desktop_bridge.RunSelfCheck ->
+          match @ui_desktop_macos.checkOsMainThread () with
+            | Err msg ->
+              let _ = @io.eprintln ("glossshift self-check failed: " ++ msg)
+              1
+            | Ok true ->
+              let granted = isAccessibilityGranted ()
+              let _ = @io.println ("glossshift self-check ok: pthread_main_np=1 ax_trusted=" ++ (if granted then "true" else "false"))
+              0
+            | Ok false ->
+              let _ = @io.eprintln "glossshift self-check failed: expected OS thread 0"
+              1
+        | @desktop_bridge.RunAutostart subArgs ->
+          (
+            let _ = @io.println (@autostart.runAutostart subArgs)
+            0
+          ) |> catch
+            | @autostart.AutostartError { message } ->
+              let _ = @io.eprintln ("glossshift failed: " ++ message)
+              1
+        | @desktop_bridge.CliError msg code ->
+          let _ = @io.eprintln msg
+          code
+        | @desktop_bridge.LaunchDesktop _ ->
+          runDesktop ()
+    )
+      |> Effect.provide platformLayer
+  if exitCode != 0 then @sys.exit exitCode else ()

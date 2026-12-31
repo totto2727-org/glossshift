@@ -1,0 +1,358 @@
+-- Loopback-only HTTP/JSON and streaming SSE client for llama-server.
+
+fn maxJsonResponseBytes : Unit -> Int
+fn maxJsonResponseBytes () = 8388608
+
+fn maxCompletionFrameBytes : Unit -> Int
+fn maxCompletionFrameBytes () = 1048576
+
+fn maxTokenBatchSize : Unit -> Int
+fn maxTokenBatchSize () = 1024
+
+fn streamReadChunkBytes : Unit -> Int
+fn streamReadChunkBytes () = 65536
+
+fn isValidEndpoint : String -> Bool
+fn isValidEndpoint endpoint =
+  match @regex.compile "^/(?:[a-z0-9-]+/)*[a-z0-9-]+$" with
+    | Err _ -> false
+    | Ok re -> @regex.isMatch re endpoint
+
+pub fn validateLoopbackTarget : LocalServer -> String -> Result String TranslationError
+pub fn validateLoopbackTarget server endpoint =
+  match @url.parse server.origin with
+    | Err _ -> Err (inferenceFailed ())
+    | Ok u ->
+      let noCreds =
+        match u.userinfo with
+          | None -> true
+          | Some info -> @str.len info == 0
+      let noQuery =
+        match u.query with
+          | None -> true
+          | Some _ -> false
+      let noFrag =
+        match u.fragment with
+          | None -> true
+          | Some _ -> false
+      let portOk =
+        match u.port with
+          | Some p -> p >= 1 && p <= 65535
+          | None -> false
+      let pathOk = @str.len u.path == 0 || u.path == "/"
+      if u.scheme != "http" || u.host != "127.0.0.1" || not noCreds || not noQuery || not noFrag || not portOk || not pathOk || not (isValidEndpoint endpoint) then
+        Err (inferenceFailed ())
+      else
+        Ok (server.origin ++ endpoint)
+
+pub fn loopbackStreamConfig : Int -> @http_native.StreamConfig
+pub fn loopbackStreamConfig timeoutMs =
+  let base = @http_native.defaultStreamConfig ()
+  @http_native.StreamConfig {
+    connectTimeoutMs = timeoutMs,
+    idleTimeoutMs = timeoutMs,
+    redirectPolicy = @http_native.RedirectError,
+    maxRedirects = 0,
+    httpsOnly = false,
+    allowHttp2 = false,
+    caCertPem = base.caCertPem,
+    sslCertFile = base.sslCertFile,
+    sslCertDir = base.sslCertDir,
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = true,
+    poolKey = "glossshift-loopback",
+    crlPems = base.crlPems,
+    crlOnlyEndEntity = false
+  }
+
+fn authHeaders : LocalServer -> Map String String
+fn authHeaders server =
+  @map.fromArray [
+    ("Authorization", "Bearer " ++ server.key),
+    ("Content-Type", "application/json")
+  ]
+
+fn readBoundedBodyLoop :
+  @http_native.StreamResponse -> @http_native.CancelToken -> MutableBuffer -> Int -> Int -> Unit ! [TranslationError] with { Ffi, Mut }
+fn readBoundedBodyLoop resp token buf maxBytes soFar =
+  let _ = checkCancelled token
+  let chunk =
+    @http_native.readStreamChunk resp (streamReadChunkBytes ())
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          if @http_native.cancelTokenIsCancelled token then raise (cancelledError ())
+          else raise (inferenceFailed ())
+  if chunk.eof then ()
+  else
+    let nextBytes = soFar + @str.len chunk.data
+    if nextBytes > maxBytes then
+      raise (inferenceFailed ())
+    else
+      let _ = @mutableBuffer.pushStr buf chunk.data
+      readBoundedBodyLoop resp token buf maxBytes nextBytes
+
+pub fn serverFetchJson :
+  LocalServer -> String -> Option String -> @http_native.CancelToken -> Int -> @json.JsonValue ! [TranslationError] with { Ffi }
+pub fn serverFetchJson server endpoint bodyOpt token timeoutMs =
+  let _ = checkCancelled token
+  let targetUrl =
+    match validateLoopbackTarget server endpoint with
+      | Ok u -> u
+      | Err e -> raise e
+  let hdrs = authHeaders server
+  let req =
+    match bodyOpt with
+      | None -> @platform.httpRequest "GET" targetUrl hdrs ""
+      | Some body -> @platform.httpRequest "POST" targetUrl hdrs body
+  let resp =
+    @http_native.openStreamWithCancel (loopbackStreamConfig timeoutMs) token req
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          if @http_native.cancelTokenIsCancelled token then raise (cancelledError ())
+          else raise (inferenceFailed ())
+  let raw =
+    @mut.withLocalMut (\() ->
+      let doneRef = @ref.new 0
+      @scope.ensuring
+        (\() ->
+          if resp.status < 200 || resp.status >= 300 then
+            raise (inferenceFailed ())
+          else
+            let buf = @mutableBuffer.new ()
+            let _ = readBoundedBodyLoop resp token buf (maxJsonResponseBytes ()) 0
+            let _ = @ref.set doneRef 1
+            @mutableBuffer.toString buf)
+        (\() ->
+          let _ = if @ref.get doneRef == 0 then @http_native.abortStream resp else ()
+          @http_native.closeStream resp))
+  let _ = checkCancelled token
+  let parsed =
+    match @json.parse raw with
+      | Ok val -> val
+      | Err _ -> raise (inferenceFailed ())
+  let _ = checkCancelled token
+  parsed
+
+pub fn serverHealthyWithCancel : LocalServer -> @http_native.CancelToken -> Bool ! [TranslationError] with { Ffi }
+pub fn serverHealthyWithCancel server token =
+  let _ = checkCancelled token
+  match validateLoopbackTarget server "/health" with
+    | Err _ -> false
+    | Ok targetUrl ->
+      (
+        let req = @platform.httpRequest "GET" targetUrl (authHeaders server) ""
+        let resp = @http_native.openStreamWithCancel (loopbackStreamConfig 1000) token req
+        @scope.ensuring
+          (\() ->
+            let _ = checkCancelled token
+            resp.status >= 200 && resp.status < 300)
+          (\() ->
+            let _ = if @http_native.cancelTokenIsCancelled token then @http_native.abortStream resp else ()
+            @http_native.closeStream resp)
+      ) |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          if @http_native.cancelTokenIsCancelled token then raise (cancelledError ())
+          else false
+
+pub fn serverHealthy : LocalServer -> Bool with { Ffi }
+pub fn serverHealthy server =
+  serverHealthyWithCancel server (@http_native.noCancelToken ())
+    |> catch | TranslationError { code = _, message = _ } -> false
+
+fn validateTokenBatch : Array @json.JsonValue -> Int -> Int -> Array Int -> Result (Array Int) TranslationError
+fn validateTokenBatch items i endIdx acc =
+  if i >= endIdx then Ok acc
+  else
+    match @array.get items i with
+      | None -> Ok acc
+      | Some (@json.JInt tok) ->
+        if tok < 0 then Err (inferenceFailed ())
+        else validateTokenBatch items (i + 1) endIdx (@array.push acc tok)
+      | Some _ -> Err (inferenceFailed ())
+
+fn validateTokensBatched : Array @json.JsonValue -> @http_native.CancelToken -> Int -> Array Int -> Array Int ! [TranslationError] with { Ffi, Async }
+fn validateTokensBatched items token i acc =
+  let _ = checkCancelled token
+  let n = @array.len items
+  if i >= n then acc
+  else
+    let nextEnd = if i + maxTokenBatchSize () < n then i + maxTokenBatchSize () else n
+    let nextAcc =
+      match validateTokenBatch items i nextEnd acc with
+        | Ok out -> out
+        | Err e -> raise e
+    let _ = if nextEnd < n then @fiber.yieldNow () else ()
+    validateTokensBatched items token nextEnd nextAcc
+
+pub fn tokenizeWithCancel :
+  LocalServer -> String -> Bool -> Bool -> @http_native.CancelToken -> Array Int ! [TranslationError] with { Ffi, Async }
+pub fn tokenizeWithCancel server content trusted addSpecial token =
+  let _ = checkCancelled token
+  let body = @json.stringify (@json.JObject (@map.fromArray [
+    ("add_special", @json.JBool addSpecial),
+    ("content", @json.JString content),
+    ("parse_special", @json.JBool trusted)
+  ]))
+  let val = serverFetchJson server "/tokenize" (Some body) token 60000
+  match @json.getField val "tokens" with
+    | Some (@json.JArray items) -> validateTokensBatched items token 0 []
+    | _ -> raise (inferenceFailed ())
+
+pub fn tokenize :
+  LocalServer -> String -> Bool -> Bool -> Array Int ! [TranslationError] with { Ffi, Async }
+pub fn tokenize server content trusted addSpecial =
+  tokenizeWithCancel server content trusted addSpecial (@http_native.noCancelToken ())
+
+pub(all) record CompletionFrame {
+  content : String,
+  stop : Bool,
+  stopType : Option String,
+  truncated : Bool
+}
+
+pub fn decodeCompletionFrame : String -> Result CompletionFrame TranslationError
+pub fn decodeCompletionFrame raw =
+  match @json.parse raw with
+    | Err _ -> Err (inferenceFailed ())
+    | Ok obj ->
+      let contentOpt =
+        match @json.getField obj "content" with
+          | Some (@json.JString s) -> Some s
+          | _ -> None
+      let stopOpt =
+        match @json.getField obj "stop" with
+          | Some (@json.JBool b) -> Some b
+          | _ -> None
+      let stopTypeRes =
+        match @json.getField obj "stop_type" with
+          | None -> Ok None
+          | Some @json.JNull -> Ok None
+          | Some (@json.JString s) -> Ok (Some s)
+          | Some _ -> Err (inferenceFailed ())
+      let truncatedRes =
+        match @json.getField obj "truncated" with
+          | None -> Ok false
+          | Some @json.JNull -> Ok false
+          | Some (@json.JBool b) -> Ok b
+          | Some _ -> Err (inferenceFailed ())
+      match (contentOpt, stopOpt, stopTypeRes, truncatedRes) with
+        | (Some content, Some stop, Ok stopType, Ok truncated) ->
+          Ok (CompletionFrame {
+            content = content,
+            stop = stop,
+            stopType = stopType,
+            truncated = truncated
+          })
+        | _ -> Err (inferenceFailed ())
+
+pub fn checkFrameOutcome : CompletionFrame -> Result Bool TranslationError
+pub fn checkFrameOutcome frame =
+  if frame.truncated || (frame.stop && frame.stopType == Some "limit") then
+    Err (outputTooLong ())
+  else if frame.stop then
+    if frame.stopType == Some "eos" || frame.stopType == Some "word" then
+      Ok true
+    else
+      Err (inferenceFailed ())
+  else
+    Ok false
+
+fn buildCompletionBody : CompletionRequest -> String
+fn buildCompletionBody req =
+  let tokensJson = @json.JArray (@array.map (\tok -> @json.JInt tok) req.tokens)
+  let stopsJson = @json.JArray (@array.map (\s -> @json.JString s) req.stops)
+  @json.stringify (@json.JObject (@map.fromArray [
+    ("cache_prompt", @json.JBool false),
+    ("n_keep", @json.JInt 0),
+    ("n_predict", @json.JInt req.budget),
+    ("prompt", tokensJson),
+    ("stop", stopsJson),
+    ("stream", @json.JBool true),
+    ("temperature", @json.JInt 0)
+  ]))
+
+fn processEventsLoop :
+  @http_native.CancelToken -> Array @http.SseEvent -> Int -> (String -> Unit ! [TranslationError] with { Async, Io, Mut }) -> Bool ! [TranslationError] with { Ffi, Async, Io, Mut }
+fn processEventsLoop token events i onDelta =
+  let _ = checkCancelled token
+  match @array.get events i with
+    | None -> false
+    | Some ev ->
+      if @str.len ev.data == 0 then
+        processEventsLoop token events (i + 1) onDelta
+      else
+        let frame =
+          match decodeCompletionFrame ev.data with
+            | Ok f -> f
+            | Err e -> raise e
+        let _ = checkCancelled token
+        let _ =
+          if @str.len frame.content > 0 then onDelta frame.content
+          else ()
+        match checkFrameOutcome frame with
+          | Err e -> raise e
+          | Ok true -> true
+          | Ok false -> processEventsLoop token events (i + 1) onDelta
+
+fn streamSseLoop :
+  @http_native.StreamResponse -> @http_native.CancelToken -> @http.SseDecoder -> (String -> Unit ! [TranslationError] with { Async, Io, Mut }) -> Bool ! [TranslationError] with { Ffi, Async, Io, Mut }
+fn streamSseLoop resp token dec onDelta =
+  let _ = checkCancelled token
+  let chunk =
+    @http_native.readStreamChunk resp (streamReadChunkBytes ())
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          if @http_native.cancelTokenIsCancelled token then raise (cancelledError ())
+          else raise (inferenceFailed ())
+  if chunk.eof then
+    let (_, tailEvents) =
+      match @http.finish dec with
+        | Ok pair -> pair
+        | Err _ -> raise (inferenceFailed ())
+    processEventsLoop token tailEvents 0 onDelta
+  else
+    let (nextDec, events) =
+      match @http.feed dec chunk.data with
+        | Ok pair -> pair
+        | Err _ -> raise (inferenceFailed ())
+    if processEventsLoop token events 0 onDelta then
+      true
+    else
+      streamSseLoop resp token nextDec onDelta
+
+pub fn streamCompletion :
+  LocalServer ->
+  CompletionRequest ->
+  @http_native.CancelToken ->
+  (String -> Unit ! [TranslationError] with { Async, Io, Mut }) ->
+  Unit ! [TranslationError] with { Ffi, Async, Io, Mut }
+pub fn streamCompletion server req token onDelta =
+  let _ = checkCancelled token
+  let targetUrl =
+    match validateLoopbackTarget server "/completion" with
+      | Ok u -> u
+      | Err e -> raise e
+  let body = buildCompletionBody req
+  let httpReq = @platform.httpRequest "POST" targetUrl (authHeaders server) body
+  let resp =
+    @http_native.openStreamWithCancel (loopbackStreamConfig 120000) token httpReq
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          if @http_native.cancelTokenIsCancelled token then raise (cancelledError ())
+          else raise (inferenceFailed ())
+  let doneRef = @ref.new 0
+  @scope.ensuring
+    (\() ->
+      if resp.status < 200 || resp.status >= 300 then
+        raise (inferenceFailed ())
+      else
+        let dec = @http.sseDecoderWithMaxBytes (maxCompletionFrameBytes ())
+        let sawStop = streamSseLoop resp token dec onDelta
+        let _ = @ref.set doneRef 1
+        if sawStop then ()
+        else raise (inferenceFailed ()))
+    (\() ->
+      let _ = if @ref.get doneRef == 0 then @http_native.abortStream resp else ()
+      @http_native.closeStream resp)

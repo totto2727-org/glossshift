@@ -1,0 +1,142 @@
+-- Whitebox tests for gshift runner: strict UTF-8 validation, atomic sibling writes, error propagation, and CLI dispatch.
+
+fn withTempRoot : (String -> Unit ! [@platform.PlatformError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut, Test }) -> Unit with { PlatformRandom, Fs, Proc, Ffi, Io, Env, Async, Clock, Mut, Test }
+fn withTempRoot body =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-cli-test-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let _ = body dir
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""
+
+test "readSource reads valid UTF-8 and rejects malformed UTF-8" =
+  withTempRoot (\dir ->
+    let goodPath = @platform.pathJoin dir "valid.md"
+    let content = "# Title\nこんにちは\n"
+    let _ = @platform.FileSystem.writeFile goodPath content
+    let readOk =
+      (Ok (readSource goodPath))
+        |> catch | RunnerError { message } -> Err message
+    let _ = @test.assertEq readOk (Ok content)
+
+    let badPath = @platform.pathJoin dir "bad.md"
+    let _ = @platform.FileSystem.writeFile badPath (@str.fromByte 255 ++ @str.fromByte 254)
+    let badRes =
+      (Ok (readSource badPath))
+        |> catch | RunnerError { message } -> Err message
+    match badRes with
+      | Ok _ -> @test.assertTrue false
+      | Err msg -> @test.assertTrue (@str.contains msg "not valid UTF-8"))
+
+test "writeTranslation writes 0644, inherits mode on force, and refuses overwriting without force" =
+  withTempRoot (\dir ->
+    let src = @platform.pathJoin dir "doc.md"
+    let dst = @platform.pathJoin dir "doc.ja.md"
+    let _ = @platform.FileSystem.writeFile src "Hello"
+    let r1 =
+      (Ok (writeTranslation dst false [src] "Konnichiwa"))
+        |> catch | RunnerError { message } -> Err message
+    let _ = @test.assertEq r1 (Ok ())
+    let st1 = @platform.FileSystem.lstat dst
+    let _ = @test.assertEq (st1.mode % 512) 420
+    let _ = @test.assertEq (@platform.FileSystem.readFile dst) "Konnichiwa"
+
+    -- Without --force, existing destination fails
+    let rDup =
+      (Ok (writeTranslation dst false [src] "Again"))
+        |> catch | RunnerError { message } -> Err message
+    let _ =
+      match rDup with
+        | Ok () -> @test.assertTrue false
+        | Err _ -> @test.assertTrue true
+
+    -- With --force, inherits existing 0600 mode
+    let _ = @platform.FileSystem.chmod dst 384
+    let rForce =
+      (Ok (writeTranslation dst true [src] "Updated"))
+        |> catch | RunnerError { message } -> Err message
+    let _ = @test.assertEq rForce (Ok ())
+    let st2 = @platform.FileSystem.lstat dst
+    let _ = @test.assertEq (st2.mode % 512) 384
+    @test.assertEq (@platform.FileSystem.readFile dst) "Updated")
+
+test "runCli handles help, version, tui rejection, and preflight before service init" =
+  withTempRoot (\dir ->
+    let initCalled = @ref.new 0
+    let noopSvc = \_ _ _ ->
+      let _ = @ref.set initCalled 1
+      ()
+    let _ = @test.assertEq (runCliWithServiceFactory ["--help"] dir noopSvc) 0
+    let _ = @test.assertEq (runCliWithServiceFactory ["--version"] dir noopSvc) 0
+    let _ = @test.assertEq (runCliWithServiceFactory ["--tui"] dir noopSvc) 1
+    let _ = @test.assertEq (@ref.get initCalled) 0
+
+    -- Invalid Markdown path fails in preflight without invoking service factory
+    let bad = @platform.pathJoin dir "notes.txt"
+    let _ = @platform.FileSystem.writeFile bad "hi"
+    let _ = @test.assertEq (runCliWithServiceFactory ["-l", "ja", bad] dir noopSvc) 1
+    @test.assertEq (@ref.get initCalled) 0)
+
+test "buildPreflightSnapshot and writeTranslation propagate realPath errors instead of swallowing them" =
+  withTempRoot (\dir ->
+    -- Missing parent dir is tolerated in snapshot so preflight reports unreadable input
+    let missingInput = @platform.pathJoin (@platform.pathJoin dir "no-such-dir") "doc.md"
+    let missingOpts = @cli_plan.BatchOptions {
+      files = [missingInput],
+      language = "ja",
+      output = @cli_plan.SiblingFiles false
+    }
+    let missingSnap =
+      (Ok (buildPreflightSnapshot missingOpts))
+        |> catch | RunnerError { message } -> Err message
+    let _ =
+      match missingSnap with
+        | Ok snap ->
+          match @cli_plan.preflight missingOpts snap with
+            | Err msg -> @test.assertTrue (@str.contains msg "could not be read")
+            | Ok _ -> @test.assertTrue false
+        | Err _ -> @test.assertTrue false
+
+    -- Regular file used as directory triggers ENOTDIR from realPath, which must propagate
+    let blocker = @platform.pathJoin dir "blocker"
+    let _ = @platform.FileSystem.writeFile blocker "not-a-directory"
+    let badDirInput = @platform.pathJoin (@platform.pathJoin blocker "sub") "doc.md"
+    let badOpts = @cli_plan.BatchOptions {
+      files = [badDirInput],
+      language = "ja",
+      output = @cli_plan.SiblingFiles false
+    }
+    let snapErr =
+      (
+        let _ = buildPreflightSnapshot badOpts
+        false
+      ) |> catch | RunnerError { message = _ } -> true
+    let _ = @test.assertTrue snapErr
+
+    -- writeTranslation must propagate realPath errors from pathKey / checkNotInput
+    let validSrc = @platform.pathJoin dir "doc.md"
+    let _ = @platform.FileSystem.writeFile validSrc "Hello"
+    let badDest = @platform.pathJoin (@platform.pathJoin blocker "sub") "doc.ja.md"
+    let writeErr =
+      (
+        let _ = writeTranslation badDest false [validSrc] "Konnichiwa"
+        false
+      ) |> catch | RunnerError { message = _ } -> true
+    let _ = @test.assertTrue writeErr
+
+    let goodDest = @platform.pathJoin dir "doc.ja.md"
+    let inputErr =
+      (
+        let _ = writeTranslation goodDest false [badDirInput] "Konnichiwa"
+        false
+      ) |> catch | RunnerError { message = _ } -> true
+    @test.assertTrue inputErr)

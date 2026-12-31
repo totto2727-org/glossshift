@@ -1,0 +1,15 @@
+is_main false
+import {
+  "totto2727/glossshift/pkg/models"
+  "std/float"
+  "std/json"
+  "std/platform"
+  "std/regex"
+  "std/schema"
+  "std/str" as @std_str
+  "std/toml"
+  "std/url"
+}
+test_import {
+  "std/platform_native"
+}

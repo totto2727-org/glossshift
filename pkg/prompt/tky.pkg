@@ -1,0 +1,8 @@
+is_main false
+import {
+  "totto2727/glossshift/pkg/models"
+  "totto2727/glossshift/pkg/config"
+  "std/regex"
+  "std/str" as @std_str
+  "std/unicode"
+}

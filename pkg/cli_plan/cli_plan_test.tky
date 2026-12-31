@@ -1,0 +1,171 @@
+-- Blackbox tests for gshift CLI argument parsing, path planning, preflight, and output bounds.
+
+fn idResolve : String -> String
+fn idResolve p = p
+
+fn isErr : Result a e -> Bool
+fn isErr res =
+  match res with
+    | Err _ -> true
+    | Ok _ -> false
+
+fn errStrOf : Result a String -> String
+fn errStrOf res =
+  match res with
+    | Err msg -> msg
+    | Ok _ -> ""
+
+fn regEntry : Int -> Int -> Int -> @cli_plan.FileEntry
+fn regEntry dev ino mode =
+  @cli_plan.FileEntry { kind = @cli_plan.Regular, dev = dev, ino = ino, mode = mode }
+
+test "parseArgs handles help, version, autostart pre-dispatch, tui rejection, and conflicts" =
+  let _ =
+    match @cli_plan.parseArgs [] idResolve with
+      | Ok @cli_plan.ShowHelp -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["--help"] idResolve with
+      | Ok @cli_plan.ShowHelp -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["-h"] idResolve with
+      | Ok @cli_plan.ShowHelp -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["--version"] idResolve with
+      | Ok @cli_plan.ShowVersion -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["-V"] idResolve with
+      | Ok @cli_plan.ShowVersion -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let _ = @test.assertEq (@cli_plan.versionText ()) "gshift v0.2.0\n"
+  let _ = @test.assertTrue (@str.contains (@cli_plan.helpText ()) "gshift [flags] <files...>")
+  let _ = @test.assertTrue (not (@str.contains (@cli_plan.helpText ()) "--tui"))
+  let _ =
+    match @cli_plan.parseArgs ["--autostart", "status"] idResolve with
+      | Ok (@cli_plan.RunAutostart sub) ->
+        let _ = @test.assertEq (@array.len sub) 1
+        @test.assertEq (@array.get sub 0) (Some "status")
+      | _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["--tui"] idResolve with
+      | Err f ->
+        let _ = @test.assertEq f.exitCode 1
+        @test.assertTrue (@str.contains f.message "--tui")
+      | Ok _ -> @test.assertTrue false
+  let _ =
+    match @cli_plan.parseArgs ["-l", "zh-Hant", "-f", "--", "-document.md"] (\p -> "/dir/" ++ p) with
+      | Ok (@cli_plan.RunTranslate opts) ->
+        let _ = @test.assertEq opts.language "zh-hant"
+        let _ = @test.assertEq (@array.get opts.files 0) (Some "/dir/-document.md")
+        match opts.output with
+          | @cli_plan.SiblingFiles true -> @test.assertTrue true
+          | _ -> @test.assertTrue false
+      | _ -> @test.assertTrue false
+  let badInvocations = [
+    ["a.md"],
+    ["--lang", "ja"],
+    ["a.md", "--lang"],
+    ["a.md", "--lang", "ja", "--force", "--stdout"],
+    ["a.md", "--lang", "ja", "--color", "never"],
+    ["a.md", "--lang", "ja", "--stdout", "--color", "sometimes"],
+    ["a.md", "--lang", "ja", "--lang", "en"],
+    ["a.md", "--lang", "ja", "--unexpected"]
+  ]
+  @array.fold (\_ argv -> @test.assertTrue (isErr (@cli_plan.parseArgs argv idResolve))) () badInvocations
+
+test "normalizeLanguage and targetPath enforce Markdown sibling rules" =
+  let nel = "\u0085"
+  let invalid = ["", " ", "-ja", "ja-", "../ja", "日本語", "ja_JP", "é", "K"]
+  let _ = @array.fold (\_ lang -> @test.assertTrue (isErr (@cli_plan.normalizeLanguage lang))) () invalid
+  let _ = @test.assertEq (@cli_plan.normalizeLanguage " EN-US ") (Ok "en-us")
+  let _ = @test.assertEq (@cli_plan.normalizeLanguage (nel ++ "JA" ++ nel)) (Ok "ja")
+  let _ = @test.assertEq (@cli_plan.normalizeLanguage "   ja   ") (Ok "ja")
+  let _ = @test.assertEq (@cli_plan.normalizeLanguage "x--1") (Ok "x--1")
+  let _ = @test.assertEq (@cli_plan.targetPath "docs/guide.md" "ja") (Ok "docs/guide.ja.md")
+  let _ = @test.assertEq (@cli_plan.targetPath "docs/guide.mbt.md" "ja") (Ok "docs/guide.ja.mbt.md")
+  let _ = @test.assertEq (@cli_plan.targetPath "docs/guide.en.mbt.md" "ja") (Ok "docs/guide.ja.mbt.md")
+  let _ = @test.assertEq (@cli_plan.targetPath "docs/guide.ja.md" "ja") (Ok "docs/guide.ja.md")
+  let _ = @test.assertEq (@cli_plan.targetPath "docs/guide.fr.md" "ja") (Ok "docs/guide.fr.ja.md")
+  @test.assertTrue (isErr (@cli_plan.targetPath "guide.MD" "ja"))
+
+test "preflight enforces collisions before overwrite, inode identity, and symlink policy" =
+  let snapCollision = @cli_plan.PreflightSnapshot {
+    realDirs = @map.fromArray [("/docs", "/docs")],
+    statsFollow = @map.fromArray [
+      ("/docs/guide.md", regEntry 1 10 420),
+      ("/docs/GUIDE.en.md", regEntry 1 11 420)
+    ],
+    statsNoFollow = @map.fromArray [
+      ("/docs/guide.md", regEntry 1 10 420),
+      ("/docs/GUIDE.en.md", regEntry 1 11 420)
+    ]
+  }
+  let dupOpts = @cli_plan.BatchOptions {
+    files = ["/docs/guide.md", "/docs/GUIDE.en.md"],
+    language = "ja",
+    output = @cli_plan.SiblingFiles false
+  }
+  let _ = @test.assertTrue (@str.contains (errStrOf (@cli_plan.preflight dupOpts snapCollision)) "same output file")
+
+  -- Hardlink input/output collision even with --force
+  let snapHardlink = @cli_plan.PreflightSnapshot {
+    realDirs = @map.fromArray [("/docs", "/docs")],
+    statsFollow = @map.fromArray [("/docs/src.md", regEntry 7 42 420)],
+    statsNoFollow = @map.fromArray [
+      ("/docs/src.md", regEntry 7 42 420),
+      ("/docs/src.ja.md", regEntry 7 42 420)
+    ]
+  }
+  let hardOpts = @cli_plan.BatchOptions {
+    files = ["/docs/src.md"],
+    language = "ja",
+    output = @cli_plan.SiblingFiles true
+  }
+  let _ = @test.assertTrue (@str.contains (errStrOf (@cli_plan.preflight hardOpts snapHardlink)) "also an input file")
+
+  -- Symlink output rejected without --force, allowed with --force
+  let snapSym = @cli_plan.PreflightSnapshot {
+    realDirs = @map.fromArray [("/docs", "/docs")],
+    statsFollow = @map.fromArray [
+      ("/docs/src.md", regEntry 1 100 420),
+      ("/docs/src.ja.md", regEntry 1 101 420)
+    ],
+    statsNoFollow = @map.fromArray [
+      ("/docs/src.md", regEntry 1 100 420),
+      ("/docs/src.ja.md", @cli_plan.FileEntry { kind = @cli_plan.Symlink, dev = 1, ino = 102, mode = 511 })
+    ]
+  }
+  let symNoForce = @cli_plan.BatchOptions { files = ["/docs/src.md"], language = "ja", output = @cli_plan.SiblingFiles false }
+  let symForce = @cli_plan.BatchOptions { files = ["/docs/src.md"], language = "ja", output = @cli_plan.SiblingFiles true }
+  let _ = @test.assertTrue (@str.contains (errStrOf (@cli_plan.preflight symNoForce snapSym)) "symbolic link")
+  let _ = @test.assertTrue (not (isErr (@cli_plan.preflight symForce snapSym)))
+
+  -- Existing regular output requires --force
+  let snapExist = @cli_plan.PreflightSnapshot {
+    realDirs = @map.fromArray [("/docs", "/docs")],
+    statsFollow = @map.fromArray [("/docs/src.md", regEntry 1 200 420)],
+    statsNoFollow = @map.fromArray [
+      ("/docs/src.md", regEntry 1 200 420),
+      ("/docs/src.ja.md", regEntry 1 201 384)
+    ]
+  }
+  let _ = @test.assertTrue (@str.contains (errStrOf (@cli_plan.preflight symNoForce snapExist)) "already exists")
+  let _ = @test.assertEq (@cli_plan.inheritMode (Some (regEntry 1 201 384))) 384
+  let _ = @test.assertEq (@cli_plan.inheritMode (Some (@cli_plan.FileEntry { kind = @cli_plan.Symlink, dev = 1, ino = 1, mode = 511 }))) 420
+  @test.assertEq (@cli_plan.inheritMode None) 420
+
+test "colorEnabled, highlightMarkdown, and boundedConcat enforce output contracts" =
+  let _ = @test.assertEq (@cli_plan.colorEnabled @cli_plan.Auto false) false
+  let _ = @test.assertEq (@cli_plan.colorEnabled @cli_plan.Auto true) true
+  let _ = @test.assertEq (@cli_plan.colorEnabled @cli_plan.Always false) true
+  let _ = @test.assertEq (@cli_plan.colorEnabled @cli_plan.Never true) false
+  let esc = @str.fromByte 27
+  let src = "# Heading\n\n```html\n<raw> & text\n```\n"
+  let _ = @test.assertEq (@cli_plan.highlightMarkdown src) (esc ++ "[36m" ++ src ++ esc ++ "[0m")
+  let _ = @test.assertEq (@cli_plan.highlightMarkdown "") ""
+  let _ = @test.assertEq (@cli_plan.maxTranslationBytes ()) 8388608
+  let _ = @test.assertEq (@cli_plan.boundedConcat ["あ", "a"] 4) (Ok "あa")
+  @test.assertTrue (isErr (@cli_plan.boundedConcat ["あ", "ab"] 4))

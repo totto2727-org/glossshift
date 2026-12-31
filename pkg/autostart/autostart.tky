@@ -1,0 +1,374 @@
+-- macOS LaunchAgent plist management without launchctl or model/config loading.
+
+pub error AutostartError {
+  message : String
+}
+
+pub fn bundleIdentifier : Unit -> String
+pub fn bundleIdentifier () = "com.totto2727.glossshift"
+
+pub fn plistFileName : Unit -> String
+pub fn plistFileName () = "com.totto2727.glossshift.plist"
+
+fn failAutostart : String -> Never ! [AutostartError]
+fn failAutostart msg =
+  raise (AutostartError { message = msg })
+
+fn findEnvEntry : Array String -> String -> Int -> Option String
+fn findEnvEntry entries prefix i =
+  match @array.get entries i with
+    | None -> None
+    | Some entry ->
+      if @str.startsWith entry prefix then
+        Some (@str.sliceClamped entry (@str.len prefix) (@str.len entry))
+      else
+        findEnvEntry entries prefix (i + 1)
+
+pub fn readEnvOption : String -> Option String with { Env }
+pub fn readEnvOption key =
+  findEnvEntry (@env.entries ()) (key ++ "=") 0
+
+fn hasControlLoop : String -> Int -> Int -> Bool
+fn hasControlLoop s pos n =
+  if pos >= n then false
+  else
+    let step =
+      (
+        let (cp, nextPos) = @unicode.decodeAt s pos
+        if cp <= 31 || (cp >= 127 && cp <= 159) then (-2)
+        else nextPos
+      ) |> catch
+        | @unicode.UnicodeError { kind = _, message = _ } -> (-2)
+    if step == (-2) then true
+    else if step <= pos then true
+    else hasControlLoop s step n
+
+fn validateAbsoluteNoControl : String -> String ! [AutostartError]
+fn validateAbsoluteNoControl value =
+  if not (@platform.pathIsAbsolute value) || hasControlLoop value 0 (@str.len value) then
+    failAutostart "path must be absolute and contain no control characters"
+  else
+    value
+
+fn hasExecBit : Int -> Bool
+fn hasExecBit mode =
+  (mode / 64) % 2 == 1 || (mode / 8) % 2 == 1 || mode % 2 == 1
+
+fn hasSharedWriteBits : Int -> Bool
+fn hasSharedWriteBits mode =
+  (mode / 16) % 2 == 1 || (mode / 2) % 2 == 1
+
+fn isOwnedSecure : @platform.FileStat -> Int -> Bool
+fn isOwnedSecure info owner =
+  info.uid == owner && not (hasSharedWriteBits info.mode)
+
+fn optionalLstat : String -> Option @platform.FileStat ! [AutostartError] with { @platform.FileSystem }
+fn optionalLstat path =
+  (
+    Some (@platform.FileSystem.lstat path)
+  ) |> catch
+    | @platform.PlatformError { kind, message = _ } ->
+      match kind with
+        | @platform.NotFound -> None
+        | _ -> failAutostart "unable to inspect autostart path"
+
+fn parsePlistRaw : String -> @plist.PlistValue ! [AutostartError]
+fn parsePlistRaw raw =
+  match @plist.parse raw with
+    | Ok val -> val
+    | Err _ -> failAutostart "invalid or unrelated autostart plist"
+
+fn validateApp : String -> Unit ! [AutostartError] with { @platform.FileSystem }
+fn validateApp app =
+  let _ = validateAbsoluteNoControl app
+  if @platform.pathExt app != ".app" then
+    failAutostart "expected an existing .app directory"
+  else
+    let appStat =
+      @platform.FileSystem.stat app
+        |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "expected an existing .app directory"
+    match appStat.kind with
+      | @platform.Directory ->
+        let infoPath = @platform.pathJoin app "Contents/Info.plist"
+        let raw =
+          @platform.FileSystem.readFile infoPath
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "invalid application Info.plist"
+        let doc =
+          match @plist.parse raw with
+            | Ok v -> v
+            | Err _ -> failAutostart "invalid application Info.plist"
+        let idOpt =
+          match @plist.getField doc "CFBundleIdentifier" with
+            | Some v -> @plist.asString v
+            | None -> None
+        let exeOpt =
+          match @plist.getField doc "CFBundleExecutable" with
+            | Some v -> @plist.asString v
+            | None -> None
+        match (idOpt, exeOpt) with
+          | (Some bid, Some exe) ->
+            if bid != bundleIdentifier () || (exe != "GlossShift" && exe != "glossshift") then
+              failAutostart "bundle identity does not match GlossShift"
+            else
+              let exePath = @platform.pathJoin (@platform.pathJoin app "Contents/MacOS") exe
+              let exeStat =
+                @platform.FileSystem.stat exePath
+                  |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "bundle executable must be an executable file"
+              match exeStat.kind with
+                | @platform.RegularFile ->
+                  if hasExecBit exeStat.mode then ()
+                  else failAutostart "bundle executable must be an executable file"
+                | _ -> failAutostart "bundle executable must be an executable file"
+          | _ -> failAutostart "invalid application Info.plist"
+      | _ -> failAutostart "expected an existing .app directory"
+
+record Registration {
+  destination : String,
+  directory : String,
+  library : String,
+  owner : Int
+}
+
+fn makeRegistration : Option String -> Registration ! [AutostartError] with { @platform.FileSystem }
+fn makeRegistration homeOpt =
+  match homeOpt with
+    | None -> failAutostart "HOME must be an owned directory"
+    | Some rawHome ->
+      let home = validateAbsoluteNoControl rawHome
+      let info =
+        @platform.FileSystem.stat home
+          |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "HOME must be an owned directory"
+      match info.kind with
+        | @platform.Directory ->
+          let library = @platform.pathJoin home "Library"
+          let directory = @platform.pathJoin library "LaunchAgents"
+          Registration {
+            destination = @platform.pathJoin directory (plistFileName ()),
+            directory = directory,
+            library = library,
+            owner = info.uid
+          }
+        | _ -> failAutostart "HOME must be an owned directory"
+
+fn checkSingleDir : String -> Int -> Bool -> Unit ! [AutostartError] with { @platform.FileSystem }
+fn checkSingleDir dirPath owner create =
+  match optionalLstat dirPath with
+    | Some info ->
+      match info.kind with
+        | @platform.Directory ->
+          if isOwnedSecure info owner then ()
+          else failAutostart "unsafe registration directory"
+        | _ -> failAutostart "unsafe registration directory"
+    | None ->
+      if create then
+        let _ =
+          @platform.FileSystem.mkdirAll dirPath
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "unsafe registration directory"
+        let _ =
+          @platform.FileSystem.chmod dirPath 448
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "unsafe registration directory"
+        ()
+      else
+        ()
+
+fn checkDirectories : Registration -> Bool -> Unit ! [AutostartError] with { @platform.FileSystem }
+fn checkDirectories reg create =
+  let _ = checkSingleDir reg.library reg.owner create
+  checkSingleDir reg.directory reg.owner create
+
+fn stringArrayValues : Array @plist.PlistValue -> Int -> Array String -> Option (Array String)
+fn stringArrayValues items i acc =
+  match @array.get items i with
+    | None -> Some acc
+    | Some item ->
+      match @plist.asString item with
+        | None -> None
+        | Some s -> stringArrayValues items (i + 1) (@array.push acc s)
+
+fn expectStringArrayField : Map String @plist.PlistValue -> String -> Option (Array String)
+fn expectStringArrayField m key =
+  match @map.getOpt m key with
+    | Some v ->
+      match @plist.asArray v with
+        | Some items -> stringArrayValues items 0 []
+        | None -> None
+    | None -> None
+
+fn parseEnvDict : @plist.PlistValue -> Option (Option String)
+fn parseEnvDict val =
+  match @plist.asDict val with
+    | None -> None
+    | Some m ->
+      let count = @map.len m
+      if count == 0 then
+        Some None
+      else if count == 1 then
+        match @map.getOpt m "XDG_CONFIG_HOME" with
+          | Some v ->
+            match @plist.asString v with
+              | Some s -> Some (Some s)
+              | None -> None
+          | None -> None
+      else
+        None
+
+fn validateAgentDict : @plist.PlistValue -> String ! [AutostartError]
+fn validateAgentDict doc =
+  match @plist.asDict doc with
+    | None -> failAutostart "invalid or unrelated autostart plist"
+    | Some m ->
+      let hasEnv = @map.has m "EnvironmentVariables"
+      let expectedCount = if hasEnv then 6 else 5
+      if @map.len m != expectedCount then
+        failAutostart "refusing unrelated or modified autostart plist"
+      else
+        let xdgOpt =
+          if hasEnv then
+            match @map.getOpt m "EnvironmentVariables" with
+              | Some ev ->
+                match parseEnvDict ev with
+                  | Some x -> x
+                  | None -> failAutostart "refusing unrelated or modified autostart plist"
+              | None -> failAutostart "refusing unrelated or modified autostart plist"
+          else
+            None
+        let _ =
+          match xdgOpt with
+            | Some x -> validateAbsoluteNoControl x
+            | None -> ""
+        let assocOk =
+          match expectStringArrayField m "AssociatedBundleIdentifiers" with
+            | Some ss -> @array.len ss == 1 && @array.get ss 0 == Some (bundleIdentifier ())
+            | None -> false
+        let labelOk =
+          match @map.getOpt m "Label" with
+            | Some v -> @plist.asString v == Some (bundleIdentifier ())
+            | None -> false
+        let sessionOk =
+          match @map.getOpt m "LimitLoadToSessionType" with
+            | Some v -> @plist.asString v == Some "Aqua"
+            | None -> false
+        let runAtLoadOk =
+          match @map.getOpt m "RunAtLoad" with
+            | Some v -> @plist.asBool v == Some true
+            | None -> false
+        let argsOpt = expectStringArrayField m "ProgramArguments"
+        match argsOpt with
+          | None -> failAutostart "refusing unrelated or modified autostart plist"
+          | Some args ->
+            if not (assocOk && labelOk && sessionOk && runAtLoadOk && @array.len args == 5) then
+              failAutostart "refusing unrelated or modified autostart plist"
+            else
+              match (@array.get args 0, @array.get args 1, @array.get args 2, @array.get args 3, @array.get args 4) with
+                | (Some "/usr/bin/open", Some "-g", Some app, Some "--args", Some "--background") ->
+                  validateAbsoluteNoControl app
+                | _ -> failAutostart "refusing unrelated or modified autostart plist"
+
+fn buildAgentPlist : String -> Option String -> @plist.PlistValue ! [AutostartError]
+fn buildAgentPlist app xdgOpt =
+  let validApp = validateAbsoluteNoControl app
+  let envMap =
+    match xdgOpt with
+      | Some rawXdg ->
+        let validXdg = validateAbsoluteNoControl rawXdg
+        @map.fromArray [("XDG_CONFIG_HOME", @plist.PString validXdg)]
+      | None -> @map.empty ()
+  @plist.PDict (@map.fromArray [
+    ("AssociatedBundleIdentifiers", @plist.PArray [@plist.PString (bundleIdentifier ())]),
+    ("EnvironmentVariables", @plist.PDict envMap),
+    ("Label", @plist.PString (bundleIdentifier ())),
+    ("LimitLoadToSessionType", @plist.PString "Aqua"),
+    ("ProgramArguments", @plist.PArray [
+      @plist.PString "/usr/bin/open",
+      @plist.PString "-g",
+      @plist.PString validApp,
+      @plist.PString "--args",
+      @plist.PString "--background"
+    ]),
+    ("RunAtLoad", @plist.PBool true)
+  ])
+
+fn readRegistration : Registration -> Option String ! [AutostartError] with { @platform.FileSystem }
+fn readRegistration reg =
+  let _ = checkDirectories reg false
+  match optionalLstat reg.destination with
+    | None -> None
+    | Some info ->
+      match info.kind with
+        | @platform.RegularFile ->
+          if not (isOwnedSecure info reg.owner) then
+            failAutostart "refusing unsafe autostart file"
+          else
+            let raw =
+              @platform.FileSystem.readFile reg.destination
+                |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "unable to read autostart plist"
+            let doc = parsePlistRaw raw
+            Some (validateAgentDict doc)
+        | _ -> failAutostart "refusing unsafe autostart file"
+
+fn publishRegistration :
+  Registration -> @plist.PlistValue -> Unit ! [AutostartError] with { @platform.FileSystem, Async, Clock, Mut }
+fn publishRegistration reg agentDoc =
+  let xml = @plist.encodeXml agentDoc
+  (
+    @platform.makeTempFileScoped reg.directory ".autostart-" 384 (\tmp ->
+      let _ = @platform.FileSystem.writeFile tmp xml
+      let _ = @platform.FileSystem.chmod tmp 384
+      let existing =
+        readRegistration reg
+          |> catch | AutostartError { message } -> raise (@platform.PlatformError { kind = @platform.InvalidInput, message = message })
+      match existing with
+        | Some _ -> @platform.FileSystem.rename tmp reg.destination
+        | None -> @platform.FileSystem.link tmp reg.destination)
+  ) |> catch
+    | @platform.PlatformError { kind = _, message } -> failAutostart message
+
+fn enableRegistration :
+  Registration -> String -> Option String -> String ! [AutostartError] with { @platform.FileSystem, Async, Clock, Mut }
+fn enableRegistration reg app xdgOpt =
+  let _ = validateApp app
+  let agentDoc = buildAgentPlist app xdgOpt
+  let _ = readRegistration reg
+  let _ = checkDirectories reg true
+  let _ = publishRegistration reg agentDoc
+  "Autostart configured for next login: " ++ app ++ "\nNo application was launched. macOS may require background-item approval."
+
+fn disableRegistration : Registration -> String ! [AutostartError] with { @platform.FileSystem }
+fn disableRegistration reg =
+  let existing = readRegistration reg
+  let _ =
+    match existing with
+      | Some _ ->
+        @platform.FileSystem.remove reg.destination
+          |> catch | @platform.PlatformError { kind = _, message = _ } -> failAutostart "unable to remove autostart plist"
+      | None -> ()
+  "Autostart not configured for next login. Any running application is unchanged."
+
+fn registrationStatus : Registration -> String ! [AutostartError] with { @platform.FileSystem }
+fn registrationStatus reg =
+  match readRegistration reg with
+    | None -> "Autostart not configured for next login."
+    | Some app ->
+      let _ = validateApp app
+      "Autostart configured for next login: " ++ app ++ "\nConfiguration only. macOS authorization and running state are not checked."
+
+pub fn runAutostartWithEnv :
+  Array String -> Option String -> Option String -> String ! [AutostartError] with { @platform.FileSystem, Async, Clock, Mut }
+pub fn runAutostartWithEnv args homeOpt xdgOpt =
+  let reg = makeRegistration homeOpt
+  let n = @array.len args
+  if n == 3 && @array.get args 0 == Some "enable" && @array.get args 1 == Some "--app" then
+    match @array.get args 2 with
+      | Some app -> enableRegistration reg app xdgOpt
+      | None -> failAutostart "Invalid private autostart arguments"
+  else if n == 1 && @array.get args 0 == Some "disable" then
+    disableRegistration reg
+  else if n == 1 && @array.get args 0 == Some "status" then
+    registrationStatus reg
+  else
+    failAutostart "Invalid private autostart arguments"
+
+pub fn runAutostart :
+  Array String -> String ! [AutostartError] with { @platform.FileSystem, Env, Async, Clock, Mut }
+pub fn runAutostart args =
+  runAutostartWithEnv args (readEnvOption "HOME") (readEnvOption "XDG_CONFIG_HOME")

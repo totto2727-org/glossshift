@@ -1,0 +1,6 @@
+is_main false
+import {
+  "std/platform"
+  "std/regex"
+  "std/str" as @std_str
+}

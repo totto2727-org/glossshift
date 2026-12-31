@@ -1,0 +1,110 @@
+-- Inference error taxonomy and local llama-server records.
+
+pub(all) type TranslationErrorCode =
+  | InvalidRequest
+  | InvalidConfig
+  | UnsupportedLanguage
+  | ModelUnavailable
+  | IntegrityMismatch
+  | ContextTooLong
+  | OutputTooLong
+  | InferenceFailed
+  | Cancelled
+
+pub(all) type TranslationStage =
+  | StageDownloadQueued
+  | StageDownloading Int (Option Int)
+  | StageVerifyingModel
+  | StageLoadingModel
+  | StagePreprocessing
+  | StageGenerating
+
+pub error TranslationError {
+  code : TranslationErrorCode,
+  message : String
+}
+
+pub(all) record TranslationErrorInfo {
+  code : TranslationErrorCode,
+  message : String
+}
+
+pub fn toErrorInfo : TranslationError -> TranslationErrorInfo
+pub fn toErrorInfo err =
+  (
+    let _ = raise err
+    TranslationErrorInfo { code = InferenceFailed, message = "" }
+  ) |> catch
+    | TranslationError { code, message } -> TranslationErrorInfo { code = code, message = message }
+
+pub(all) record LocalServer {
+  origin : String,
+  key : String
+}
+
+pub(all) record ServerInstance {
+  server : LocalServer,
+  proc : @platform.PipedProcess,
+  keyDir : String,
+  outDone : Deferred Unit,
+  errDone : Deferred Unit
+}
+
+pub(all) record CompletionRequest {
+  budget : Int,
+  stops : Array String,
+  tokens : Array Int
+}
+
+pub(all) record TokenizedPrompt {
+  stops : Array String,
+  tokens : Array Int
+}
+
+pub fn inferenceFailed : Unit -> TranslationError
+pub fn inferenceFailed () =
+  TranslationError {
+    code = InferenceFailed,
+    message = "Local translation failed. Check the selected GGUF model and available memory."
+  }
+
+pub fn invalidMetadata : Unit -> TranslationError
+pub fn invalidMetadata () =
+  TranslationError {
+    code = InvalidConfig,
+    message = "The GGUF model metadata does not support the configured prompt format."
+  }
+
+pub fn serverUnavailable : Unit -> TranslationError
+pub fn serverUnavailable () =
+  TranslationError {
+    code = ModelUnavailable,
+    message = "The packaged local inference server could not start. Check the model configuration and available memory."
+  }
+
+pub fn outputTooLong : Unit -> TranslationError
+pub fn outputTooLong () =
+  TranslationError {
+    code = OutputTooLong,
+    message = "The translation exceeded the output or context token limit. Translate a smaller section or increase the configured limits."
+  }
+
+pub fn contextTooLong : Unit -> TranslationError
+pub fn contextTooLong () =
+  TranslationError {
+    code = ContextTooLong,
+    message = "The source text exceeds the local model context. Translate a smaller section."
+  }
+
+pub fn cancelledError : Unit -> TranslationError
+pub fn cancelledError () =
+  TranslationError {
+    code = Cancelled,
+    message = "Translation cancelled."
+  }
+
+pub fn checkCancelled : @http_native.CancelToken -> Unit ! [TranslationError] with { Ffi }
+pub fn checkCancelled token =
+  if @http_native.cancelTokenIsCancelled token then
+    raise (cancelledError ())
+  else ()

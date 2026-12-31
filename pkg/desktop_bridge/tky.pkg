@@ -1,0 +1,10 @@
+is_main false
+import {
+  "std/float"
+  "std/json"
+  "std/platform"
+  "std/ui_desktop"
+  "totto2727/glossshift/pkg/config"
+  "totto2727/glossshift/pkg/desktop_domain"
+  "totto2727/glossshift/pkg/models"
+}

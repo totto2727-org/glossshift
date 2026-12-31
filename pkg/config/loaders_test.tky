@@ -1,0 +1,156 @@
+-- Blackbox tests for FS/Env loaders in pkg/config.
+
+fn withTempRoot : (String -> Unit ! [@platform.PlatformError] with { @platform.FileSystem, @platform.CommandExecutor, Async, Clock, Mut, Test }) -> Unit with { Fs, Proc, Ffi, Env, Async, Clock, Mut, Test }
+fn withTempRoot body =
+  let res =
+    (
+      @scope.acquireRelease
+        (\() -> @platform.FileSystem.makeTempDir "/tmp" "gs-cfg-test-")
+        (\dir ->
+          @platform.FileSystem.remove dir
+            |> catch | @platform.PlatformError { kind = _, message = _ } -> ())
+        (\dir ->
+          let _ = body dir
+          Ok ())
+    ) |> catch | @platform.PlatformError { kind = _, message } -> Err message
+      |> Effect.provide (@platform_native.nativeLayer ())
+  match res with
+    | Ok () -> ()
+    | Err msg -> @test.assertEq msg ""
+
+test "loadLocalConfigWithEnv defaults when missing, validates explicit path, and overrides model" =
+  withTempRoot (\dir ->
+    let xdgCfg = @platform.pathJoin dir "xdg-config"
+    let xdgCache = @platform.pathJoin dir "xdg-cache"
+    let envMissing = @config.EnvOverrides {
+      explicitConfig = None,
+      selectedModel = None,
+      home = Some dir,
+      xdgCacheHome = Some xdgCache,
+      xdgConfigHome = Some xdgCfg
+    }
+    let defCfg =
+      (Ok (@config.loadLocalConfigWithEnv envMissing))
+        |> catch | @config.ConfigError { code = _, message } -> Err message
+    let _ =
+      match defCfg with
+        | Err m -> @test.assertEq m ""
+        | Ok c ->
+          let _ = @test.assertEq c.contextSize 262144
+          @test.assertEq c.cacheDirectory (@platform.pathJoin (@platform.pathJoin xdgCache "glossshift") "models")
+
+    let missingExplicit = @config.EnvOverrides {
+      explicitConfig = Some (@platform.pathJoin dir "absent.json"),
+      selectedModel = None,
+      home = Some dir,
+      xdgCacheHome = Some xdgCache,
+      xdgConfigHome = Some xdgCfg
+    }
+    let explicitMissingOk =
+      (
+        let _ = @config.loadLocalConfigWithEnv missingExplicit
+        false
+      ) |> catch | @config.ConfigError { code = _, message = _ } -> true
+    let _ = @test.assertTrue explicitMissingOk
+
+    let relExplicit = @config.EnvOverrides {
+      explicitConfig = Some "relative/local.json",
+      selectedModel = None,
+      home = Some dir,
+      xdgCacheHome = Some xdgCache,
+      xdgConfigHome = Some xdgCfg
+    }
+    let relOk =
+      (
+        let _ = @config.loadLocalConfigWithEnv relExplicit
+        false
+      ) |> catch | @config.ConfigError { code = _, message = _ } -> true
+    let _ = @test.assertTrue relOk
+
+    let customPath = @platform.pathJoin dir "local.json"
+    let _ = @platform.FileSystem.writeFile customPath "{\"model\":\"plamo-3-translate-0.8b\",\"contextSize\":16384,\"maxTokens\":4096}"
+    let envOverride = @config.EnvOverrides {
+      explicitConfig = Some customPath,
+      selectedModel = Some "plamo-3-translate-2b",
+      home = Some dir,
+      xdgCacheHome = Some xdgCache,
+      xdgConfigHome = Some xdgCfg
+    }
+    let overRes =
+      (Ok (@config.loadLocalConfigWithEnv envOverride))
+        |> catch | @config.ConfigError { code = _, message } -> Err message
+    match overRes with
+      | Err m -> @test.assertEq m ""
+      | Ok c ->
+        let _ = @test.assertEq c.model.sha256 "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13"
+        let _ = @test.assertEq c.contextSize 16384
+        @test.assertEq c.maxTokens 4096)
+
+test "loadDesktopConfigWithEnv creates 0644 defaults atomically and preserves existing files" =
+  withTempRoot (\dir ->
+    let xdgCfg = @platform.pathJoin dir "cfg"
+    let env = @config.EnvOverrides {
+      explicitConfig = None,
+      selectedModel = None,
+      home = Some dir,
+      xdgCacheHome = None,
+      xdgConfigHome = Some xdgCfg
+    }
+    let firstRes =
+      (Ok (@config.loadDesktopConfigWithEnv env))
+        |> catch | @config.ConfigError { code = _, message } -> Err message
+    let _ =
+      match firstRes with
+        | Err m -> @test.assertEq m ""
+        | Ok loaded ->
+          let _ = @test.assertTrue loaded.createdFiles
+          let _ = @test.assertEq loaded.settings.window.width 560.0
+          let dest = @platform.pathJoin loaded.directory "config.toml"
+          let st = @platform.FileSystem.lstat dest
+          @test.assertEq (st.mode % 512) 420
+
+    -- Second call sees existing file and does not recreate it
+    let secondRes =
+      (Ok (@config.loadDesktopConfigWithEnv env))
+        |> catch | @config.ConfigError { code = _, message } -> Err message
+    let _ =
+      match secondRes with
+        | Err m -> @test.assertEq m ""
+        | Ok loaded -> @test.assertEq loaded.createdFiles false
+
+    -- Corrupt existing file fails instead of overwriting it
+    let dest = @platform.pathJoin (@platform.pathJoin xdgCfg "glossshift") "config.toml"
+    let _ = @platform.FileSystem.writeFile dest "not = [valid toml"
+    let corruptFailed =
+      (
+        let _ = @config.loadDesktopConfigWithEnv env
+        false
+      ) |> catch | @config.ConfigError { code = _, message = _ } -> true
+    let _ = @test.assertTrue corruptFailed
+    let _ = @test.assertEq (@platform.FileSystem.readFile dest) "not = [valid toml"
+
+    -- Existing config.toml symlink is preserved without clobbering target
+    let symRoot = @platform.pathJoin dir "sym-cfg"
+    let symDir = @platform.pathJoin symRoot "glossshift"
+    let _ = @platform.FileSystem.mkdirAll symDir
+    let symTarget = @platform.pathJoin dir "linked-target.toml"
+    let _ = @platform.FileSystem.writeFile symTarget (@config.defaultToml ())
+    let symDest = @platform.pathJoin symDir "config.toml"
+    let rc = @platform.CommandExecutor.run "ln" ["-s", symTarget, symDest]
+    let _ = @test.assertEq rc 0
+    let symEnv = @config.EnvOverrides {
+      explicitConfig = None,
+      selectedModel = None,
+      home = Some dir,
+      xdgCacheHome = None,
+      xdgConfigHome = Some symRoot
+    }
+    let symRes =
+      (Ok (@config.loadDesktopConfigWithEnv symEnv))
+        |> catch | @config.ConfigError { code = _, message } -> Err message
+    match symRes with
+      | Err m -> @test.assertEq m ""
+      | Ok loaded ->
+        let _ = @test.assertEq loaded.createdFiles false
+        let st = @platform.FileSystem.lstat symDest
+        @test.assertEq st.kind @platform.Symlink)

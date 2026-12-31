@@ -1,0 +1,14 @@
+is_main true
+import {
+  "totto2727/glossshift/pkg/config"
+  "totto2727/glossshift/pkg/prompt"
+  "totto2727/glossshift/pkg/cli_plan"
+  "totto2727/glossshift/pkg/inference"
+  "totto2727/glossshift/pkg/autostart"
+  "std/http_native"
+  "std/platform"
+  "std/platform_native"
+  "std/str" as @std_str
+  "std/term"
+  "std/unicode"
+}

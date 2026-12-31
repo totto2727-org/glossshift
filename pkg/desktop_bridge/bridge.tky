@@ -1,0 +1,293 @@
+-- Pure desktop CLI parsing, status strings, and typed AppKit bridge builders.
+
+pub(all) type DesktopCliCommand =
+  | LaunchDesktop Bool
+  | ShowHelp
+  | ShowVersion
+  | RunSelfCheck
+  | RunPermissionCheck
+  | RunAutostart (Array String)
+  | CliError String Int
+
+pub(all) record ShortcutRegistration {
+  id : String,
+  shortcut : String,
+  targetLanguage : String
+}
+
+pub(all) record ShortcutPlan {
+  entries : Array ShortcutRegistration,
+  hotkeys : Array @ui_desktop.HotkeyRegistration
+}
+
+pub fn desktopHelpText : Unit -> String
+pub fn desktopHelpText () =
+  "Usage: glossshift [--background | --help | --version | --self-check | --permission-check]\n"
+    ++ "       glossshift autostart <enable --app PATH | disable | status>\n"
+
+pub fn desktopVersionText : Unit -> String
+pub fn desktopVersionText () =
+  "glossshift 0.2.0\n"
+
+pub fn parseDesktopArgs : Array String -> Option String -> DesktopCliCommand
+pub fn parseDesktopArgs rawArgs bgEnv =
+  let args = @array.filter (\arg -> not (@str.startsWith arg "-psn_")) rawArgs
+  let count = @array.len args
+  let envBackground =
+    match bgEnv with
+      | Some "1" -> true
+      | _ -> false
+  match @array.get args 0 with
+    | None -> LaunchDesktop envBackground
+    | Some first ->
+      match first with
+        | "autostart" -> RunAutostart (@array.sliceClamped args 1 count)
+        | "--autostart" -> RunAutostart (@array.sliceClamped args 1 count)
+        | "--help" ->
+          if count == 1 then ShowHelp
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "-h" ->
+          if count == 1 then ShowHelp
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "--version" ->
+          if count == 1 then ShowVersion
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "-V" ->
+          if count == 1 then ShowVersion
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "--self-check" ->
+          if count == 1 then RunSelfCheck
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "--permission-check" ->
+          if count == 1 then RunPermissionCheck
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | "--background" ->
+          if count == 1 then LaunchDesktop true
+          else CliError "Unexpected GlossShift arguments. Run glossshift --help." 2
+        | _ ->
+          CliError "Unknown GlossShift option. Run glossshift --help." 2
+
+pub fn initialStatusMessage : Bool -> Bool -> String
+pub fn initialStatusMessage granted created =
+  if not granted then
+    "Enable Accessibility access for GlossShift in System Settings."
+  else if created then
+    "Created application configuration"
+  else
+    "Ready"
+
+pub fn ensureDesktopAccessibility : Bool -> Bool with { @platform.SystemPermissions }
+pub fn ensureDesktopAccessibility background =
+  if @platform.isPermissionGranted (@platform.SystemPermissions.check @platform.Accessibility) then
+    true
+  else if background then
+    false
+  else
+    @platform.isPermissionGranted (@platform.SystemPermissions.request @platform.Accessibility)
+
+fn uriDisplayName : String -> String
+fn uriDisplayName uri =
+  let parts = @str.split uri "/"
+  let n = @array.len parts
+  if n <= 0 then "custom-model"
+  else
+    match @array.get parts (n - 1) with
+      | Some last ->
+        let trimmed = @str.trim last
+        if @str.len trimmed > 0 then trimmed else "custom-model"
+      | None -> "custom-model"
+
+pub fn buildModelSettingsSummary : @config.LocalConfig -> @desktop_domain.ModelSettingsSummary
+pub fn buildModelSettingsSummary cfg =
+  let modelName =
+    match @models.findBySha256 cfg.model.sha256 with
+      | Some preset -> preset.id
+      | None -> uriDisplayName cfg.model.uri
+  let promptKind =
+    match cfg.model.prompt with
+      | @models.Plamo -> "PLaMo"
+      | @models.Chat -> "Chat"
+  @desktop_domain.ModelSettingsSummary {
+    modelName = modelName,
+    promptKind = promptKind,
+    sourceLanguage = cfg.sourceLanguage,
+    contextSize = cfg.contextSize,
+    maxTokens = cfg.maxTokens
+  }
+
+pub fn buildPanelSnapshot : @desktop_domain.PopupState -> @ui_desktop.PanelSnapshot
+pub fn buildPanelSnapshot st =
+  let (renderMode, toggleOn) =
+    match st.mode with
+      | @desktop_domain.Plain -> (@ui_desktop.ModePlain, true)
+      | @desktop_domain.Markdown -> (@ui_desktop.ModeMarkdown, false)
+  let isErr =
+    match st.phase with
+      | @desktop_domain.Error _ -> true
+      | _ -> false
+  let progress =
+    match st.phase with
+      | @desktop_domain.Active _ stage ->
+        Some (@ui_desktop.PanelProgress {
+          permille = @desktop_domain.stageProgressPermille stage,
+          detail = @desktop_domain.stageProgressDetail stage
+        })
+      | @desktop_domain.Cancelling _ _ ->
+        Some (@ui_desktop.PanelProgress {
+          permille = None,
+          detail = "Stopping active operation…"
+        })
+      | _ -> None
+  let statusAction =
+    match st.phase with
+      | @desktop_domain.Active _ _ ->
+        Some (@ui_desktop.ActionButtonSpec {
+          id = "cancel",
+          title = "Cancel",
+          isEnabled = true,
+          isPrimary = false
+        })
+      | @desktop_domain.Cancelling _ _ ->
+        Some (@ui_desktop.ActionButtonSpec {
+          id = "cancel",
+          title = "Cancelling…",
+          isEnabled = false,
+          isPrimary = false
+        })
+      | _ -> None
+  let srcLabel =
+    if @str.len st.settings.sourceLanguage > 0 then
+      "Source (" ++ st.settings.sourceLanguage ++ ")"
+    else "Source"
+  let tgtLabel =
+    match st.targetLanguage with
+      | Some lang -> "Translation (" ++ lang ++ ")"
+      | None -> "Translation"
+  @ui_desktop.PanelSnapshot {
+    title = "GlossShift",
+    subtitle = @desktop_domain.formatSettingsSubtitle st,
+    toggleId = "plain_mode",
+    toggleLabel = "Plain text",
+    toggleOn = toggleOn,
+    statusText = st.status,
+    isError = isErr,
+    progress = progress,
+    statusAction = statusAction,
+    leftPane = @ui_desktop.PaneSnapshot {
+      id = "source",
+      title = srcLabel,
+      content = st.sourceText,
+      mode = renderMode,
+      copyButtonId = "copy_source",
+      copyButtonTitle = "Copy"
+    },
+    rightPane = @ui_desktop.PaneSnapshot {
+      id = "translation",
+      title = tgtLabel,
+      content = st.output,
+      mode = renderMode,
+      copyButtonId = "copy_translation",
+      copyButtonTitle = "Copy"
+    },
+    actions = [
+      @ui_desktop.ActionButtonSpec { id = "hide", title = "Hide", isEnabled = true, isPrimary = false },
+      @ui_desktop.ActionButtonSpec { id = "quit", title = "Quit", isEnabled = true, isPrimary = false }
+    ]
+  }
+
+pub fn buildAppMenuItems : Unit -> Array @ui_desktop.MenuItemSpec
+pub fn buildAppMenuItems () =
+  [
+    @ui_desktop.MenuItemSpec { id = "copy_translation", title = "Copy translation", keyEquivalent = "c", modifiers = ["cmd"], isSeparator = false },
+    @ui_desktop.MenuItemSpec { id = "copy_source", title = "Copy source", keyEquivalent = "c", modifiers = ["cmd", "shift"], isSeparator = false },
+    @ui_desktop.MenuItemSpec { id = "close_window", title = "Close window", keyEquivalent = "w", modifiers = ["cmd"], isSeparator = false },
+    @ui_desktop.menuSeparator (),
+    @ui_desktop.MenuItemSpec { id = "quit", title = "Quit GlossShift", keyEquivalent = "q", modifiers = ["cmd"], isSeparator = false }
+  ]
+
+pub fn buildTrayConfig : Option String -> @ui_desktop.TrayConfig
+pub fn buildTrayConfig iconPath =
+  @ui_desktop.TrayConfig {
+    tooltip = "GlossShift",
+    title = "GlossShift",
+    iconPath = iconPath,
+    symbolName = None,
+    isTemplate = true,
+    menuItems = [
+      @ui_desktop.MenuItemSpec { id = "quit", title = "Quit GlossShift", keyEquivalent = "", modifiers = [], isSeparator = false }
+    ]
+  }
+
+fn floorWindowDim : F64 -> Int -> Int
+fn floorWindowDim v fallback =
+  if @float.isFinite v && v >= 1.0 && v <= 2147483647.0 then
+    @float.toInt v
+  else
+    fallback
+
+pub fn buildAppConfig : @config.DesktopSettings -> Bool -> @ui_desktop.LiveAppConfig
+pub fn buildAppConfig settings background =
+  let w = settings.window
+  let width = floorWindowDim w.width 560
+  let height = floorWindowDim w.height 360
+  let minWidth = floorWindowDim w.minWidth 320
+  let minHeight = floorWindowDim w.minHeight 180
+  @ui_desktop.LiveAppConfig {
+    appName = "GlossShift",
+    activationPolicy = @ui_desktop.PolicyRegular,
+    backgroundLaunch = background,
+    window = @ui_desktop.WindowConfig {
+      title = "GlossShift",
+      width = width,
+      height = height,
+      minWidth = minWidth,
+      minHeight = minHeight,
+      defaultVisible = not background,
+      hideOnClose = true,
+      moveToActiveSpace = true,
+      bounds = None
+    }
+  }
+
+fn buildRegistrations : Array @config.ShortcutConfig -> Array String -> Int -> Array ShortcutRegistration -> Array ShortcutRegistration
+fn buildRegistrations items keys i acc =
+  match (@array.get items i, @array.get keys i) with
+    | (Some item, Some key) ->
+      buildRegistrations items keys (i + 1) (@array.push acc (ShortcutRegistration {
+        id = "shortcut-" ++ @int.toString i,
+        shortcut = key,
+        targetLanguage = item.targetLanguage
+      }))
+    | _ -> acc
+
+fn shortcutKeys : @config.ShortcutConfig -> String
+fn shortcutKeys item = item.keys
+
+fn toHotkeyRegistration : ShortcutRegistration -> @ui_desktop.HotkeyRegistration
+fn toHotkeyRegistration e =
+  @ui_desktop.HotkeyRegistration {
+    id = e.id,
+    shortcut = e.shortcut
+  }
+
+pub fn buildShortcutPlan : Array @config.ShortcutConfig -> Result ShortcutPlan String
+pub fn buildShortcutPlan shortcuts =
+  let rawKeys = @array.map shortcutKeys shortcuts
+  match @desktop_domain.validateShortcuts rawKeys with
+    | Err msg -> Err msg
+    | Ok normalized ->
+      let entries = buildRegistrations shortcuts normalized 0 []
+      let hotkeys = @array.map toHotkeyRegistration entries
+      Ok (ShortcutPlan { entries = entries, hotkeys = hotkeys })
+
+fn lookupShortcutLoop : Array ShortcutRegistration -> String -> Int -> Option String
+fn lookupShortcutLoop entries id i =
+  match @array.get entries i with
+    | None -> None
+    | Some entry ->
+      if entry.id == id then Some entry.targetLanguage
+      else lookupShortcutLoop entries id (i + 1)
+
+pub fn lookupShortcutTarget : Array ShortcutRegistration -> String -> Option String
+pub fn lookupShortcutTarget entries id =
+  lookupShortcutLoop entries id 0

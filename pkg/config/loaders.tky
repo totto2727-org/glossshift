@@ -1,0 +1,148 @@
+-- Filesystem and environment loaders for local.json and config.toml.
+
+pub(all) record LoadedDesktopConfig {
+  settings : DesktopSettings,
+  createdFiles : Bool,
+  directory : String
+}
+
+fn findEnvEntry : Array String -> String -> Int -> Option String
+fn findEnvEntry entries prefix i =
+  match @array.get entries i with
+    | None -> None
+    | Some entry ->
+      if @str.startsWith entry prefix then
+        Some (@str.sliceClamped entry (@str.len prefix) (@str.len entry))
+      else
+        findEnvEntry entries prefix (i + 1)
+
+pub fn readEnvOption : String -> Option String with { Env }
+pub fn readEnvOption key =
+  findEnvEntry (@env.entries ()) (key ++ "=") 0
+
+pub fn readEnvOverrides : Unit -> EnvOverrides with { Env }
+pub fn readEnvOverrides () =
+  EnvOverrides {
+    explicitConfig = readEnvOption "GLOSSSHIFT_CONFIG",
+    selectedModel = readEnvOption "GLOSSSHIFT_MODEL",
+    home = readEnvOption "HOME",
+    xdgCacheHome = readEnvOption "XDG_CACHE_HOME",
+    xdgConfigHome = readEnvOption "XDG_CONFIG_HOME"
+  }
+
+pub fn loadLocalConfigWithEnv : EnvOverrides -> LocalConfig ! [ConfigError] with { @platform.FileSystem }
+pub fn loadLocalConfigWithEnv env =
+  match resolveConfigPath env with
+    | None -> raise (invalidDefault ())
+    | Some configPath ->
+      if not (@platform.pathIsAbsolute configPath) then
+        raise (invalidDefault ())
+      else
+        let exists = @platform.FileSystem.exists configPath
+        let isExplicit =
+          match env.explicitConfig with
+            | Some _ -> true
+            | None -> false
+        if isExplicit && not exists then
+          raise (invalidDefault ())
+        else
+          let file =
+            if exists then
+              let raw =
+                @platform.FileSystem.readFile configPath
+                  |> catch
+                    | @platform.PlatformError { kind = _, message = _ } -> raise (invalidDefault ())
+              match parseLocalConfigJson raw with
+                | Ok parsed -> parsed
+                | Err e -> raise e
+            else
+              emptyFile ()
+          match resolveLocalConfig file env with
+            | Ok cfg -> cfg
+            | Err e -> raise e
+
+pub fn loadLocalConfig : Unit -> LocalConfig ! [ConfigError] with { @platform.FileSystem, Env }
+pub fn loadLocalConfig () =
+  loadLocalConfigWithEnv (readEnvOverrides ())
+
+pub fn resolveDesktopConfigRoot : EnvOverrides -> Result String ConfigError
+pub fn resolveDesktopConfigRoot env =
+  let xdgAbs =
+    match env.xdgConfigHome with
+      | Some xdg -> if @platform.pathIsAbsolute xdg then Some xdg else None
+      | None -> None
+  let rootOpt =
+    match xdgAbs with
+      | Some xdg -> Some xdg
+      | None ->
+        match env.home with
+          | Some home -> Some (@platform.pathJoin home ".config")
+          | None -> None
+  match rootOpt with
+    | Some root ->
+      if @platform.pathIsAbsolute root then Ok root
+      else desktopInvalid "GlossShift config.toml is invalid"
+    | None -> desktopInvalid "GlossShift config.toml is invalid"
+
+fn optionalLstatExists : String -> Bool ! [@platform.PlatformError] with { @platform.FileSystem }
+fn optionalLstatExists path =
+  (
+    let _ = @platform.FileSystem.lstat path
+    true
+  ) |> catch
+    | @platform.PlatformError { kind, message = _ } ->
+      match kind with
+        | @platform.NotFound -> false
+        | _ -> raise (@platform.PlatformError { kind = kind, message = "failed to inspect config path" })
+
+pub fn initializeDesktopConfig :
+  String -> Bool ! [@platform.PlatformError] with { @platform.FileSystem, Async, Clock, Mut }
+pub fn initializeDesktopConfig destination =
+  if optionalLstatExists destination then
+    false
+  else
+    let dir = @platform.pathDirname destination
+    let _ = @platform.FileSystem.mkdirAll dir
+    @platform.makeTempFileScoped dir ".config-" 384 (\tmp ->
+      let _ = @platform.FileSystem.writeFile tmp (defaultToml ())
+      let _ = @platform.FileSystem.chmod tmp 420
+      (
+        let _ = @platform.FileSystem.link tmp destination
+        true
+      ) |> catch
+        | @platform.PlatformError { kind, message } ->
+          match kind with
+            | @platform.AlreadyExists -> false
+            | _ -> raise (@platform.PlatformError { kind = kind, message = message }))
+
+pub fn loadDesktopConfigWithEnv :
+  EnvOverrides -> LoadedDesktopConfig ! [ConfigError] with { @platform.FileSystem, Async, Clock, Mut }
+pub fn loadDesktopConfigWithEnv env =
+  match resolveDesktopConfigRoot env with
+    | Err e -> raise e
+    | Ok root ->
+      let directory = @platform.pathJoin root "glossshift"
+      let destination = @platform.pathJoin directory "config.toml"
+      let created =
+        initializeDesktopConfig destination
+          |> catch
+            | @platform.PlatformError { kind = _, message = _ } ->
+              raise (ConfigError { code = InvalidConfig, message = "GlossShift config.toml is invalid" })
+      let raw =
+        @platform.FileSystem.readFile destination
+          |> catch
+            | @platform.PlatformError { kind = _, message = _ } ->
+              raise (ConfigError { code = InvalidConfig, message = "GlossShift config.toml is invalid" })
+      match parseDesktopConfigToml raw with
+        | Err e -> raise e
+        | Ok settings ->
+          LoadedDesktopConfig {
+            settings = settings,
+            createdFiles = created,
+            directory = directory
+          }
+
+pub fn loadDesktopConfig :
+  Unit -> LoadedDesktopConfig ! [ConfigError] with { @platform.FileSystem, Env, Async, Clock, Mut }
+pub fn loadDesktopConfig () =
+  loadDesktopConfigWithEnv (readEnvOverrides ())

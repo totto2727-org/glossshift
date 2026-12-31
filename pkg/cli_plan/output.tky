@@ -1,0 +1,38 @@
+-- Output byte budgets and terminal ANSI styling rules.
+
+pub fn maxTranslationBytes : Unit -> Int
+pub fn maxTranslationBytes () = 8388608
+
+pub fn colorEnabled : ColorChoice -> Bool -> Bool
+pub fn colorEnabled choice stdoutIsTerminal =
+  match choice with
+    | Always -> true
+    | Auto -> stdoutIsTerminal
+    | Never -> false
+
+pub fn highlightMarkdown : String -> String
+pub fn highlightMarkdown source =
+  if @str.len source == 0 then ""
+  else
+    let esc = @str.fromByte 27
+    esc ++ "[36m" ++ source ++ esc ++ "[0m"
+
+pub fn boundedCheck : Int -> String -> Int -> Result Int String
+pub fn boundedCheck currentBytes delta maxBytes =
+  let nextBytes = currentBytes + @str.len delta
+  if nextBytes > maxBytes then Err "translation exceeded the maximum output size"
+  else Ok nextBytes
+
+fn boundedConcatLoop : Array String -> Int -> Int -> Int -> String -> Result String String
+fn boundedConcatLoop chunks i currentBytes maxBytes acc =
+  match @array.get chunks i with
+    | None -> Ok acc
+    | Some chunk ->
+      match boundedCheck currentBytes chunk maxBytes with
+        | Err msg -> Err msg
+        | Ok nextBytes ->
+          boundedConcatLoop chunks (i + 1) nextBytes maxBytes (acc ++ chunk)
+
+pub fn boundedConcat : Array String -> Int -> Result String String
+pub fn boundedConcat chunks maxBytes =
+  boundedConcatLoop chunks 0 0 maxBytes ""

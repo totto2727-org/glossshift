@@ -1,0 +1,91 @@
+-- Priority mailbox backed by std/pubsub.StrategyQueue.
+-- Priority order: cancellation flag > urgent sliding(1) > controls bounded(16) > events bounded(256).
+
+pub record Mailboxes {
+  cancellation : Ref,
+  urgent : @pubsub.StrategyQueue @desktop_domain.ControllerMessage,
+  controls : @pubsub.StrategyQueue @desktop_domain.ControllerMessage,
+  events : @pubsub.StrategyQueue @desktop_domain.ControllerMessage,
+  wake : @pubsub.StrategyQueue Int
+}
+
+pub fn makeMailboxes : Unit -> Mailboxes with { Async, Mut }
+pub fn makeMailboxes () =
+  Mailboxes {
+    cancellation = @ref.new 0,
+    urgent = @pubsub.queueSliding 1,
+    controls = @pubsub.queueBounded 16,
+    events = @pubsub.queueBounded 256,
+    wake = @pubsub.queueSliding 1
+  }
+
+fn signalWake : Mailboxes -> Unit with { Async, Mut }
+fn signalWake mb =
+  let _ = @pubsub.queueTryOffer mb.wake 1
+  ()
+
+pub fn notify : Mailboxes -> @desktop_domain.ControllerMessage -> Unit with { Async, Mut }
+pub fn notify mb msg =
+  let _ = @pubsub.queueTryOffer mb.urgent msg
+  signalWake mb
+
+pub fn send : Mailboxes -> @desktop_domain.ControllerMessage -> Unit with { Async, Mut }
+pub fn send mb msg =
+  let outcome = @pubsub.queueTryOffer mb.controls msg
+  let _ =
+    if outcome.accepted then ()
+    else
+      let _ = @pubsub.queueClear mb.controls
+      let _ = @pubsub.queueTryOffer mb.urgent (@desktop_domain.MsgActionFailed "The translation queue is busy. Try the shortcut again.")
+      ()
+  signalWake mb
+
+pub fn emit : Mailboxes -> @desktop_domain.ControllerMessage -> Unit with { Async, Mut }
+pub fn emit mb msg =
+  let _ = @pubsub.queueOffer mb.events msg
+  signalWake mb
+
+pub fn clearEvents : Mailboxes -> Unit with { Async, Mut }
+pub fn clearEvents mb =
+  let _ = @pubsub.queueClear mb.events
+  ()
+
+pub fn requestCancel : Mailboxes -> Unit with { Async, Mut }
+pub fn requestCancel mb =
+  let _ = @ref.set mb.cancellation 1
+  signalWake mb
+
+fn takeFlag : Ref -> Bool with { Mut }
+fn takeFlag r =
+  if @ref.get r != 0 then
+    let _ = @ref.set r 0
+    true
+  else
+    false
+
+pub fn poll : Mailboxes -> Option @desktop_domain.ControllerMessage with { Async, Mut }
+pub fn poll mb =
+  if takeFlag mb.cancellation then
+    Some @desktop_domain.MsgCancel
+  else
+    match @pubsub.queuePoll mb.urgent with
+      | Some msg -> Some msg
+      | None ->
+        match @pubsub.queuePoll mb.controls with
+          | Some msg -> Some msg
+          | None -> @pubsub.queuePoll mb.events
+
+pub fn awaitMessage : Mailboxes -> Option Int with { Async, Mut }
+pub fn awaitMessage mb =
+  @pubsub.queueTakeOption mb.wake
+
+pub fn isClosed : Mailboxes -> Bool with { Async, Mut }
+pub fn isClosed mb =
+  @pubsub.queueIsShutdown mb.wake
+
+pub fn shutdown : Mailboxes -> Unit with { Async, Mut }
+pub fn shutdown mb =
+  let _ = @pubsub.queueShutdown mb.controls
+  let _ = @pubsub.queueShutdown mb.events
+  let _ = @pubsub.queueShutdown mb.urgent
+  @pubsub.queueShutdown mb.wake

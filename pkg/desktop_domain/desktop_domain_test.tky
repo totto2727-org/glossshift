@@ -1,0 +1,207 @@
+-- Blackbox tests for desktop popup domain state machine, Cancel transitions, stage/progress formatting, and shortcut normalization.
+
+fn mustReqId : String -> @desktop_domain.RequestId
+fn mustReqId raw =
+  match @desktop_domain.makeRequestId raw with
+    | Some id -> id
+    | None -> @desktop_domain.formatDesktopRequestId 0 0
+
+fn activeState : @desktop_domain.RequestId -> @desktop_domain.PopupState
+fn activeState id =
+  let init = @desktop_domain.initialState "Ready" (@desktop_domain.defaultGuidance ())
+  (@desktop_domain.transition init (@desktop_domain.MsgRequest id "Japanese")).state
+
+test "RequestId rejects empty strings and formats desktop-gen-seq" =
+  let _ =
+    match @desktop_domain.makeRequestId "" with
+      | None -> @test.assertTrue true
+      | Some _ -> @test.assertTrue false
+  let id = @desktop_domain.formatDesktopRequestId 3 7
+  let _ = @test.assertEq (@desktop_domain.requestIdText id) "desktop-3-7"
+  @test.assertTrue (@desktop_domain.requestIdEq id (mustReqId "desktop-3-7"))
+
+test "popup domain concatenates deltas and rejects late events after completion" =
+  let first = mustReqId "first"
+  let s1 = @desktop_domain.acceptEvent (activeState first) (@desktop_domain.Delta first "Hello")
+  let s2 = @desktop_domain.acceptEvent s1 (@desktop_domain.Delta first " world")
+  let complete = @desktop_domain.acceptEvent s2 (@desktop_domain.Finished first)
+  let _ = @test.assertEq complete.phase @desktop_domain.Complete
+  let _ = @test.assertEq complete.mode @desktop_domain.Markdown
+  let _ = @test.assertEq complete.sourceText "No text captured yet."
+  let _ = @test.assertEq complete.output "Hello world"
+  let _ = @test.assertEq complete.status "Translation complete"
+  let late = [
+    @desktop_domain.StageChanged first @desktop_domain.StageLoadingModel,
+    @desktop_domain.Started first "late",
+    @desktop_domain.Delta first "late",
+    @desktop_domain.Finished first,
+    @desktop_domain.Failed first "late"
+  ]
+  @array.fold (\_ ev ->
+    let next = @desktop_domain.acceptEvent complete ev
+    let _ = @test.assertEq next.phase @desktop_domain.Complete
+    let _ = @test.assertEq next.output "Hello world"
+    @test.assertEq next.sourceText "No text captured yet."
+  ) () late
+
+test "newer requests isolate stale captures, stages, deltas, failures, and cancellations" =
+  let first = mustReqId "first"
+  let second = mustReqId "second"
+  let t1 = @desktop_domain.transition (activeState first) (@desktop_domain.MsgRequest second "English")
+  let _ = @test.assertEq (@array.len t1.directives) 1
+  let _ =
+    match @array.get t1.directives 0 with
+      | Some (@desktop_domain.DirStart id lang) ->
+        let _ = @test.assertTrue (@desktop_domain.requestIdEq id second)
+        @test.assertEq lang "English"
+      | _ -> @test.assertTrue false
+  let staleStage = @desktop_domain.acceptEvent t1.state (@desktop_domain.StageChanged first @desktop_domain.StageLoadingModel)
+  let _ = @test.assertEq staleStage.status "Capturing selected text…"
+  let staleDelta = @desktop_domain.acceptEvent t1.state (@desktop_domain.Delta first "stale")
+  let _ = @test.assertEq staleDelta.output ""
+  let staleCap = @desktop_domain.transition t1.state (@desktop_domain.MsgCaptured first "stale")
+  let _ = @test.assertEq (@array.len staleCap.directives) 0
+  let _ = @test.assertEq staleCap.state.sourceText "No text captured yet."
+  let staleFail = @desktop_domain.transition t1.state (@desktop_domain.MsgEvent (@desktop_domain.Failed first "stale"))
+  let _ = @test.assertEq (@array.len staleFail.directives) 0
+  let _ = @test.assertEq staleFail.state.output ""
+  let staleCancelDone = @desktop_domain.transition t1.state (@desktop_domain.MsgCancelled first)
+  @test.assertEq staleCancelDone.state.phase (@desktop_domain.Active second @desktop_domain.StageCapturing)
+
+test "cancel state machine transitions idle -> active -> cancelling -> cancelled and preserves partial output" =
+  let init = @desktop_domain.initialState "Ready" (@desktop_domain.defaultGuidance ())
+  -- Idle cancel is a no-op
+  let idleCancel = @desktop_domain.transition init @desktop_domain.MsgCancel
+  let _ = @test.assertEq idleCancel.state.phase @desktop_domain.Ready
+  let _ = @test.assertEq (@array.len idleCancel.directives) 0
+
+  let id = mustReqId "req-cancel"
+  let started = (@desktop_domain.transition init (@desktop_domain.MsgRequest id "Japanese")).state
+  let _ = @test.assertTrue (@desktop_domain.isOperationActive started.phase)
+  let streamed = @desktop_domain.acceptEvent started (@desktop_domain.Delta id "Partial result")
+  let _ = @test.assertEq streamed.output "Partial result"
+
+  -- First cancel moves immediately to Cancelling… with DirCancelActive
+  let cancelling = @desktop_domain.transition streamed @desktop_domain.MsgCancel
+  let _ = @test.assertTrue (@desktop_domain.isOperationCancelling cancelling.state.phase)
+  let _ = @test.assertEq cancelling.state.status "Cancelling…"
+  let _ = @test.assertEq cancelling.state.output "Partial result"
+  let _ =
+    match (@array.len cancelling.directives, @array.get cancelling.directives 0) with
+      | (1, Some (@desktop_domain.DirCancelActive cid)) -> @test.assertTrue (@desktop_domain.requestIdEq cid id)
+      | _ -> @test.assertTrue false
+
+  -- Duplicate cancel while Cancelling is a no-op
+  let dupCancel = @desktop_domain.transition cancelling.state @desktop_domain.MsgCancel
+  let _ = @test.assertEq (@array.len dupCancel.directives) 0
+  let _ = @test.assertEq dupCancel.state.status "Cancelling…"
+
+  -- Late deltas and failures while Cancelling are ignored
+  let lateDelta = @desktop_domain.acceptEvent cancelling.state (@desktop_domain.Delta id " ignored")
+  let _ = @test.assertEq lateDelta.output "Partial result"
+  let lateFail = @desktop_domain.transition cancelling.state (@desktop_domain.MsgEvent (@desktop_domain.Failed id "aborted"))
+  let _ = @test.assertEq lateFail.state.status "Cancelling…"
+  let _ = @test.assertEq (@array.len lateFail.directives) 0
+
+  -- MsgCancelled settles cleanly to Cancelled preserving partial output
+  let settled = @desktop_domain.transition cancelling.state (@desktop_domain.MsgCancelled id)
+  let _ = @test.assertEq settled.state.phase @desktop_domain.Cancelled
+  let _ = @test.assertEq settled.state.status "Translation cancelled"
+  let _ = @test.assertEq settled.state.output "Partial result"
+  let _ = @test.assertEq (@array.len settled.directives) 0
+
+  -- Cancel after settled is a no-op
+  let afterCancel = @desktop_domain.transition settled.state @desktop_domain.MsgCancel
+  @test.assertEq (@array.len afterCancel.directives) 0
+
+test "GLOSSSHIFT-4 tracks fine-grained stages, byte/progress formatting, model settings, and failure stage" =
+  let settings = @desktop_domain.ModelSettingsSummary {
+    modelName = "plamo-3-translate-2b",
+    promptKind = "PLaMo",
+    sourceLanguage = "en",
+    contextSize = 262144,
+    maxTokens = 65536
+  }
+  let init = @desktop_domain.initialStateWithSettings "Ready" (@desktop_domain.defaultGuidance ()) settings
+  let _ = @test.assertEq (@desktop_domain.formatSettingsSubtitle init) "Model: plamo-3-translate-2b (PLaMo) · Source: en · Ctx: 262,144 · Max: 65,536"
+  let _ = @test.assertEq (@desktop_domain.formatByteCount 512) "512 B"
+  let _ = @test.assertEq (@desktop_domain.formatByteCount 2048) "2.0 KB"
+  let _ = @test.assertEq (@desktop_domain.formatByteCount 5242880) "5.0 MB"
+  let _ = @test.assertEq (@desktop_domain.formatByteCount 2147483648) "2.0 GB"
+
+  let id = mustReqId "req-stages"
+  let s0 = (@desktop_domain.transition init (@desktop_domain.MsgRequest id "Japanese")).state
+  let _ = @test.assertEq (@desktop_domain.formatSettingsSubtitle s0) "Model: plamo-3-translate-2b (PLaMo) · en -> Japanese · Ctx: 262,144 · Max: 65,536"
+  let _ = @test.assertEq s0.status "Capturing selected text…"
+
+  let s1 = @desktop_domain.acceptEvent s0 (@desktop_domain.StageChanged id @desktop_domain.StageDownloadQueued)
+  let _ = @test.assertEq s1.status "Model download queued…"
+
+  let dlStage = @desktop_domain.StageDownloading 262144000 (Some 524288000)
+  let s2 = @desktop_domain.acceptEvent s1 (@desktop_domain.StageChanged id dlStage)
+  let _ = @test.assertEq s2.status "Downloading model (50%)…"
+  let _ = @test.assertEq (@desktop_domain.stageProgressPermille dlStage) (Some 500)
+  let _ = @test.assertEq (@desktop_domain.stageProgressDetail dlStage) "250.0 MB / 500.0 MB (50%)"
+
+  let unknownStage = @desktop_domain.StageDownloading 1048576 None
+  let _ = @test.assertEq (@desktop_domain.stageProgressPermille unknownStage) None
+  let _ = @test.assertEq (@desktop_domain.stageProgressDetail unknownStage) "1.0 MB downloaded"
+
+  let s3 = @desktop_domain.acceptEvent s2 (@desktop_domain.StageChanged id @desktop_domain.StageVerifyingModel)
+  let _ = @test.assertEq s3.status "Verifying model…"
+
+  let s4 = @desktop_domain.acceptEvent s3 (@desktop_domain.StageChanged id @desktop_domain.StageLoadingModel)
+  let _ = @test.assertEq s4.status "Loading model…"
+
+  -- Failure during model loading reports exact stage and message
+  let failedLoad = @desktop_domain.transition s4 (@desktop_domain.MsgEvent (@desktop_domain.Failed id "Out of memory"))
+  let _ = @test.assertEq failedLoad.state.phase (@desktop_domain.Error (Some "Model loading"))
+  let _ = @test.assertEq failedLoad.state.status "Failed during Model loading"
+  let _ = @test.assertEq failedLoad.state.output "Model loading failed: Out of memory"
+  match (@array.len failedLoad.directives, @array.get failedLoad.directives 0) with
+    | (1, Some @desktop_domain.DirReveal) -> @test.assertTrue true
+    | _ -> @test.assertTrue false
+
+test "failure reveals popup and invalidates request; mode toggle keeps raw text" =
+  let first = mustReqId "first"
+  let failed = @desktop_domain.transition (activeState first) (@desktop_domain.MsgEvent (@desktop_domain.Failed first "Selection denied"))
+  let _ = @test.assertEq failed.state.phase (@desktop_domain.Error (Some "Selection capture"))
+  let _ = @test.assertEq failed.state.output "Selection capture failed: Selection denied"
+  let _ = @test.assertEq failed.state.status "Failed during Selection capture"
+  let _ =
+    match (@array.len failed.directives, @array.get failed.directives 0) with
+      | (1, Some @desktop_domain.DirReveal) -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  let late = @desktop_domain.acceptEvent failed.state (@desktop_domain.Delta first "late")
+  let _ = @test.assertEq late.output "Selection capture failed: Selection denied"
+
+  let captured = (@desktop_domain.transition (activeState first) (@desktop_domain.MsgCaptured first "# Raw")).state
+  let translated = @desktop_domain.acceptEvent captured (@desktop_domain.Delta first "**Translation**")
+  let plain = (@desktop_domain.transition translated (@desktop_domain.MsgSetMode @desktop_domain.Plain)).state
+  let _ = @test.assertEq (@desktop_domain.paneText plain @desktop_domain.Source) "# Raw"
+  let _ = @test.assertEq (@desktop_domain.paneText plain @desktop_domain.Translation) "**Translation**"
+  let copyT = @desktop_domain.transition plain (@desktop_domain.MsgCopy @desktop_domain.Translation)
+  let _ =
+    match (@array.len copyT.directives, @array.get copyT.directives 0) with
+      | (1, Some (@desktop_domain.DirCopy text)) -> @test.assertEq text "**Translation**"
+      | _ -> @test.assertTrue false
+  let hideT = @desktop_domain.transition plain @desktop_domain.MsgHide
+  match (@array.len hideT.directives, @array.get hideT.directives 0) with
+    | (1, Some @desktop_domain.DirHide) -> @test.assertTrue true
+    | _ -> @test.assertTrue false
+
+test "normalizeShortcut and validateShortcuts normalize spellings and reject duplicates" =
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Ctrl+Super+KeyJ") "cmd+ctrl+j"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut " Command + Control + j ") "cmd+ctrl+j"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Alt+Digit2") "alt+2"
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Ctrl+BracketLeft") "ctrl+["
+  let _ = @test.assertEq (@desktop_domain.normalizeShortcut "Option+Slash") "alt+/"
+  let _ =
+    match @desktop_domain.validateShortcuts ["Ctrl+Super+KeyJ", "Alt+Digit2"] with
+      | Ok xs ->
+        let _ = @test.assertEq (@array.get xs 0) (Some "cmd+ctrl+j")
+        @test.assertEq (@array.get xs 1) (Some "alt+2")
+      | Err msg -> @test.assertEq msg ""
+  match @desktop_domain.validateShortcuts ["Ctrl+Super+KeyJ", "Command+Control+j"] with
+    | Err _ -> @test.assertTrue true
+    | Ok _ -> @test.assertTrue false

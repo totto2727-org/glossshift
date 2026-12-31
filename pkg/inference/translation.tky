@@ -1,0 +1,361 @@
+-- Prompt tokenization, context budgeting, lazy single-server lifecycle, and request serialization.
+
+fn singleToken : Array Int -> Int ! [TranslationError]
+fn singleToken tokens =
+  if @array.len tokens != 1 then
+    raise (invalidMetadata ())
+  else
+    match @array.get tokens 0 with
+      | Some tok -> tok
+      | None -> raise (invalidMetadata ())
+
+fn isTrustedRole : @prompt.Role -> Bool
+fn isTrustedRole role =
+  match role with
+    | @prompt.System -> true
+    | @prompt.User -> false
+
+fn roleName : @prompt.Role -> String
+fn roleName role =
+  match role with
+    | @prompt.System -> "system"
+    | @prompt.User -> "user"
+
+fn tokenizePlamoParts :
+  LocalServer -> Array @prompt.Message -> @http_native.CancelToken -> Int -> Array (Array Int) -> Array (Array Int) ! [TranslationError] with { Ffi, Async }
+fn tokenizePlamoParts server msgs token i acc =
+  let _ = checkCancelled token
+  match @array.get msgs i with
+    | None -> acc
+    | Some msg ->
+      let toks = tokenizeWithCancel server msg.content (isTrustedRole msg.role) false token
+      tokenizePlamoParts server msgs token (i + 1) (@array.push acc toks)
+
+fn tokenizePlamoWithCancel : LocalServer -> Array @prompt.Message -> @http_native.CancelToken -> TokenizedPrompt ! [TranslationError] with { Ffi, Async }
+fn tokenizePlamoWithCancel server msgs token =
+  let _ = checkCancelled token
+  let bos = tokenizeWithCancel server "<|plamo:bos|>" true false token
+  let tag = tokenizeWithCancel server "<|plamo:tag|>" true false token
+  let bosTok = singleToken bos
+  let tagTok = singleToken tag
+  if bosTok == tagTok then
+    raise (invalidMetadata ())
+  else
+    let parts = tokenizePlamoParts server msgs token 0 []
+    let allTokens = @array.concat bos (@array.concatChunks parts)
+    TokenizedPrompt {
+      stops = ["<|plamo:tag|>", "<|plamo:bos|>"],
+      tokens = allTokens
+    }
+
+fn isUserMessage : @prompt.Message -> Bool
+fn isUserMessage m =
+  match m.role with
+    | @prompt.User -> true
+    | @prompt.System -> false
+
+fn encodeTemplateMessage : String -> @prompt.Message -> @json.JsonValue
+fn encodeTemplateMessage marker m =
+  let content =
+    match m.role with
+      | @prompt.User -> marker
+      | @prompt.System -> m.content
+  @json.JObject (@map.fromArray [
+    ("content", @json.JString content),
+    ("role", @json.JString (roleName m.role))
+  ])
+
+fn appendMessageContent : String -> @prompt.Message -> String
+fn appendMessageContent acc m =
+  acc ++ m.content
+
+fn chatSourceText : Array @prompt.Message -> String ! [TranslationError]
+fn chatSourceText msgs =
+  let userMsgs = @array.filter isUserMessage msgs
+  if @array.len msgs == 0 || @array.len userMsgs != 1 then
+    raise (invalidMetadata ())
+  else
+    match @array.get userMsgs 0 with
+      | Some m -> m.content
+      | None -> raise (invalidMetadata ())
+
+fn applyChatTemplateWithCancel :
+  LocalServer -> Array @prompt.Message -> String -> @http_native.CancelToken -> String ! [TranslationError] with { Ffi }
+fn applyChatTemplateWithCancel server msgs marker token =
+  let _ = checkCancelled token
+  let encoded = @json.JArray (@array.map (encodeTemplateMessage marker) msgs)
+  let body = @json.stringify (@json.JObject (@map.fromArray [
+    ("add_generation_prompt", @json.JBool true),
+    ("messages", encoded)
+  ]))
+  let resp = serverFetchJson server "/apply-template" (Some body) token 30000
+  match @json.getField resp "prompt" with
+    | Some (@json.JString rendered) -> rendered
+    | _ -> raise (inferenceFailed ())
+
+fn withBosWithCancel : LocalServer -> Array Int -> @http_native.CancelToken -> Array Int ! [TranslationError] with { Ffi, Async }
+fn withBosWithCancel server head token =
+  let _ = checkCancelled token
+  let props = serverFetchJson server "/props" None token 15000
+  match @json.getField props "bos_token" with
+    | Some (@json.JString bosStr) ->
+      if @str.len bosStr == 0 then head
+      else
+        let bos = tokenizeWithCancel server bosStr true false token
+        let automatic = tokenizeWithCancel server "" false true token
+        let tok = singleToken bos
+        let first = @array.get head 0
+        let hasAuto = @array.fold (\found tok2 -> found || tok2 == tok) false automatic
+        if hasAuto && first != Some tok then
+          @array.concat [tok] head
+        else
+          head
+    | _ -> raise (inferenceFailed ())
+
+fn tokenizeChatWithCancel : LocalServer -> Array @prompt.Message -> @http_native.CancelToken -> TokenizedPrompt ! [TranslationError] with { Ffi, Async }
+fn tokenizeChatWithCancel server msgs token =
+  let _ = checkCancelled token
+  let source = chatSourceText msgs
+  let combined = @array.fold appendMessageContent "" msgs
+  let marker = @prompt.unusedMarker combined
+  let rendered = applyChatTemplateWithCancel server msgs marker token
+  let parts = @str.split rendered marker
+  if @array.len parts != 2 then
+    raise (invalidMetadata ())
+  else
+    match (@array.get parts 0, @array.get parts 1) with
+      | (Some before, Some after) ->
+        let prelude = tokenizeWithCancel server before true false token
+        let head = withBosWithCancel server prelude token
+        let body = tokenizeWithCancel server source false false token
+        let tail = tokenizeWithCancel server after true false token
+        TokenizedPrompt {
+          stops = [],
+          tokens = @array.concat (@array.concat head body) tail
+        }
+      | _ -> raise (invalidMetadata ())
+
+pub fn tokenizePromptWithCancel :
+  LocalServer -> @config.LocalConfig -> Array @prompt.Message -> @http_native.CancelToken -> TokenizedPrompt ! [TranslationError] with { Ffi, Async }
+pub fn tokenizePromptWithCancel server cfg msgs token =
+  match cfg.model.prompt with
+    | @models.Plamo -> tokenizePlamoWithCancel server msgs token
+    | @models.Chat -> tokenizeChatWithCancel server msgs token
+
+pub fn tokenizePrompt :
+  LocalServer -> @config.LocalConfig -> Array @prompt.Message -> TokenizedPrompt ! [TranslationError] with { Ffi, Async }
+pub fn tokenizePrompt server cfg msgs =
+  tokenizePromptWithCancel server cfg msgs (@http_native.noCancelToken ())
+
+pub fn computeBudget : Int -> @config.LocalConfig -> Result Int TranslationError
+pub fn computeBudget promptTokens cfg =
+  if promptTokens >= cfg.contextSize then
+    Err (contextTooLong ())
+  else
+    let remaining = cfg.contextSize - promptTokens
+    let budget = if cfg.maxTokens < remaining then cfg.maxTokens else remaining
+    Ok budget
+
+pub record TranslationService {
+  cfg : @config.LocalConfig,
+  executable : String,
+  minimalEnv : Array (String, String),
+  startupTimeoutMs : Int,
+  dlCfg : @http_native.DownloadConfig,
+  lockMu : Semaphore,
+  inUse : Ref,
+  cached : Queue (Option ServerInstance)
+}
+
+fn tryAcquireServiceLock : TranslationService -> Bool with { Async, Mut }
+fn tryAcquireServiceLock svc =
+  @semaphore.withPermits svc.lockMu 1 (\() ->
+    if @ref.get svc.inUse == 0 then
+      let _ = @ref.set svc.inUse 1
+      true
+    else false)
+
+fn releaseServiceLock : TranslationService -> Unit with { Async, Mut }
+fn releaseServiceLock svc =
+  @semaphore.withPermits svc.lockMu 1 (\() ->
+    let _ = @ref.set svc.inUse 0
+    ())
+
+fn acquireServiceLockWithCancel :
+  TranslationService -> @http_native.CancelToken -> Unit ! [TranslationError] with { Ffi, Async, Clock, Mut }
+fn acquireServiceLockWithCancel svc token =
+  let _ = checkCancelled token
+  if tryAcquireServiceLock svc then ()
+  else
+    let _ = sleepCancellable 10 token
+    acquireServiceLockWithCancel svc token
+
+fn mapPromptErr : @prompt.PromptError -> TranslationError
+fn mapPromptErr err =
+  (
+    let _ = raise err
+    inferenceFailed ()
+  ) |> catch
+    | @prompt.PromptError { code, message } ->
+      let mapped =
+        match code with
+          | @prompt.InvalidRequest -> InvalidRequest
+          | @prompt.UnsupportedLanguage -> UnsupportedLanguage
+      TranslationError { code = mapped, message = message }
+
+fn mapModelErrCode : @model.ModelErrorCode -> TranslationErrorCode
+fn mapModelErrCode code =
+  match code with
+    | @model.IntegrityMismatch -> IntegrityMismatch
+    | @model.ModelUnavailable -> ModelUnavailable
+    | @model.ModelCancelled -> Cancelled
+
+fn mapModelStage : @model.ModelStageEvent -> TranslationStage
+fn mapModelStage ev =
+  match ev with
+    | @model.ModelDownloadQueued -> StageDownloadQueued
+    | @model.ModelDownloading dl tot -> StageDownloading dl tot
+    | @model.ModelVerifying -> StageVerifyingModel
+
+fn ensureServerWithProgress :
+  TranslationService ->
+  @http_native.CancelToken ->
+  (TranslationStage -> Unit with { Async, Io, Mut }) ->
+  LocalServer ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+fn ensureServerWithProgress svc token onStage =
+  let _ = checkCancelled token
+  let existing = @queue.take svc.cached
+  match existing with
+    | Some inst ->
+      let _ = @queue.offer svc.cached (Some inst)
+      inst.server
+    | None ->
+      let storedRef = @ref.new 0
+      @scope.ensuring
+        (\() ->
+          let modelPath =
+            @model.resolveModelWithProgress svc.cfg svc.dlCfg token (\msg -> @io.eprintln msg) (\ev -> onStage (mapModelStage ev))
+              |> catch | @model.ModelError { code, message } -> raise (TranslationError { code = mapModelErrCode code, message = message })
+          let _ = checkCancelled token
+          let _ = onStage StageLoadingModel
+          let inst = startServerWithCancel modelPath svc.cfg svc.executable svc.minimalEnv svc.startupTimeoutMs token
+          let _ = @ref.set storedRef 1
+          let _ = @queue.offer svc.cached (Some inst)
+          inst.server)
+        (\() ->
+          if @ref.get storedRef == 0 then
+            let _ = @queue.offer svc.cached None
+            ()
+          else ())
+
+pub fn startTranslationServiceWith :
+  @config.LocalConfig ->
+  String ->
+  Array (String, String) ->
+  Int ->
+  @http_native.DownloadConfig ->
+  TranslationService with { Async, Mut }
+pub fn startTranslationServiceWith cfg executable minimalEnv startupTimeoutMs dlCfg =
+  let cached = @queue.bounded 1
+  let _ = @queue.offer cached None
+  TranslationService {
+    cfg = cfg,
+    executable = executable,
+    minimalEnv = minimalEnv,
+    startupTimeoutMs = startupTimeoutMs,
+    dlCfg = dlCfg,
+    lockMu = @semaphore.make 1,
+    inUse = @ref.new 0,
+    cached = cached
+  }
+
+pub fn stopTranslationService :
+  TranslationService -> Unit with { @platform.FileSystem, @platform.Process, Fs, Async, Clock, Mut }
+pub fn stopTranslationService svc =
+  let prev = swapCell svc.cached None
+  match prev with
+    | Some inst -> stopServerInstance inst
+    | None -> ()
+
+pub fn withTranslationServiceWith :
+  @config.LocalConfig ->
+  String ->
+  Array (String, String) ->
+  Int ->
+  @http_native.DownloadConfig ->
+  (TranslationService -> a ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }) ->
+  a ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+pub fn withTranslationServiceWith cfg executable minimalEnv startupTimeoutMs dlCfg use =
+  let svc = startTranslationServiceWith cfg executable minimalEnv startupTimeoutMs dlCfg
+  @scope.ensuring
+    (\() -> use svc)
+    (\() -> stopTranslationService svc)
+
+pub fn defaultMinimalEnv : Unit -> Array (String, String) with { Env }
+pub fn defaultMinimalEnv () =
+  let withHome =
+    match @config.readEnvOption "HOME" with
+      | Some h -> [("HOME", h)]
+      | None -> []
+  match @config.readEnvOption "TMPDIR" with
+    | Some t -> @array.push withHome ("TMPDIR", t)
+    | None -> withHome
+
+pub fn startTranslationService :
+  @config.LocalConfig ->
+  TranslationService with { Env, Async, Mut }
+pub fn startTranslationService cfg =
+  let exe = @env.getOr "GLOSSSHIFT_LLAMA_SERVER" "llama-server"
+  startTranslationServiceWith cfg exe (defaultMinimalEnv ()) 120000 (@model.defaultDownloadConfig ())
+
+pub fn withTranslationService :
+  @config.LocalConfig ->
+  (TranslationService -> a ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }) ->
+  a ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Env, Async, Clock, Mut }
+pub fn withTranslationService cfg use =
+  let exe = @env.getOr "GLOSSSHIFT_LLAMA_SERVER" "llama-server"
+  withTranslationServiceWith cfg exe (defaultMinimalEnv ()) 120000 (@model.defaultDownloadConfig ()) use
+
+pub fn translateStreamWithProgress :
+  TranslationService ->
+  @prompt.TranslationRequest ->
+  @http_native.CancelToken ->
+  (TranslationStage -> Unit with { Async, Io, Mut }) ->
+  (String -> Unit ! [TranslationError] with { Async, Io, Mut }) ->
+  Unit ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+pub fn translateStreamWithProgress svc req token onStage onDelta =
+  let _ = checkCancelled token
+  let msgs =
+    match @prompt.makePrompt req svc.cfg with
+      | Ok m -> m
+      | Err e -> raise (mapPromptErr e)
+  let _ = acquireServiceLockWithCancel svc token
+  @scope.ensuring
+    (\() ->
+      let _ = checkCancelled token
+      let srv = ensureServerWithProgress svc token onStage
+      let _ = checkCancelled token
+      let _ = onStage StagePreprocessing
+      let tokenized = tokenizePromptWithCancel srv svc.cfg msgs token
+      let budget =
+        match computeBudget (@array.len tokenized.tokens) svc.cfg with
+          | Ok b -> b
+          | Err e -> raise e
+      let _ = checkCancelled token
+      let _ = onStage StageGenerating
+      let creq = CompletionRequest {
+        budget = budget,
+        stops = tokenized.stops,
+        tokens = tokenized.tokens
+      }
+      streamCompletion srv creq token onDelta)
+    (\() -> releaseServiceLock svc)
+
+pub fn translateStream :
+  TranslationService ->
+  @prompt.TranslationRequest ->
+  @http_native.CancelToken ->
+  (String -> Unit ! [TranslationError] with { Async, Io, Mut }) ->
+  Unit ! [TranslationError] with { @platform.FileSystem, @platform.Process, PlatformRandom, Fs, Ffi, Io, Async, Clock, Mut }
+pub fn translateStream svc req token onDelta =
+  translateStreamWithProgress svc req token (\_ -> ()) onDelta

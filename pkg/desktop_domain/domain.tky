@@ -1,0 +1,487 @@
+-- Pure desktop popup state machine, branded RequestId, operation stage/progress formatting, and stale-event isolation.
+
+pub record RequestId {
+  raw : String
+}
+
+pub fn makeRequestId : String -> Option RequestId
+pub fn makeRequestId raw =
+  if @str.len raw == 0 then None
+  else Some (RequestId { raw = raw })
+
+pub fn formatDesktopRequestId : Int -> Int -> RequestId
+pub fn formatDesktopRequestId generation sequence =
+  RequestId { raw = "desktop-" ++ @int.toString generation ++ "-" ++ @int.toString sequence }
+
+pub fn requestIdText : RequestId -> String
+pub fn requestIdText id = id.raw
+
+pub fn requestIdEq : RequestId -> RequestId -> Bool
+pub fn requestIdEq a b = a.raw == b.raw
+
+pub(all) type DisplayMode =
+  | Markdown
+  | Plain
+
+pub(all) type Pane =
+  | Source
+  | Translation
+
+pub(all) type OperationStage =
+  | StageCapturing
+  | StageDownloadQueued
+  | StageDownloading Int (Option Int)
+  | StageVerifyingModel
+  | StageLoadingModel
+  | StagePreprocessing
+  | StageGenerating
+
+pub(all) type Phase =
+  | Ready
+  | Active RequestId OperationStage
+  | Cancelling RequestId OperationStage
+  | Cancelled
+  | Complete
+  | Error (Option String)
+
+pub(all) record ModelSettingsSummary {
+  modelName : String,
+  promptKind : String,
+  sourceLanguage : String,
+  contextSize : Int,
+  maxTokens : Int
+}
+
+pub fn defaultModelSettings : Unit -> ModelSettingsSummary
+pub fn defaultModelSettings () =
+  ModelSettingsSummary {
+    modelName = "plamo-3-translate-0.8b",
+    promptKind = "PLaMo",
+    sourceLanguage = "auto",
+    contextSize = 262144,
+    maxTokens = 262144
+  }
+
+pub(all) record PopupState {
+  phase : Phase,
+  mode : DisplayMode,
+  settings : ModelSettingsSummary,
+  targetLanguage : Option String,
+  sourceText : String,
+  output : String,
+  status : String
+}
+
+pub(all) type TranslationEvent =
+  | StageChanged RequestId OperationStage
+  | Started RequestId String
+  | Delta RequestId String
+  | Finished RequestId
+  | Failed RequestId String
+
+pub(all) type ControllerMessage =
+  | MsgEvent TranslationEvent
+  | MsgRequest RequestId String
+  | MsgRequestCaptured RequestId String String
+  | MsgCaptured RequestId String
+  | MsgCancel
+  | MsgCancelled RequestId
+  | MsgSetMode DisplayMode
+  | MsgCopy Pane
+  | MsgCopied
+  | MsgHide
+  | MsgQuit
+  | MsgActionFailed String
+  | MsgRevealFailed String
+
+pub(all) type Directive =
+  | DirStart RequestId String
+  | DirStartCaptured RequestId String String
+  | DirCancelActive RequestId
+  | DirStop
+  | DirCopy String
+  | DirReveal
+  | DirHide
+  | DirQuit
+
+pub(all) record Transition {
+  state : PopupState,
+  directives : Array Directive
+}
+
+pub fn defaultGuidance : Unit -> String
+pub fn defaultGuidance () =
+  "Select text in any application, then press a configured shortcut."
+
+pub fn isOperationActive : Phase -> Bool
+pub fn isOperationActive phase =
+  match phase with
+    | Active _ _ -> true
+    | _ -> false
+
+pub fn isOperationCancelling : Phase -> Bool
+pub fn isOperationCancelling phase =
+  match phase with
+    | Cancelling _ _ -> true
+    | _ -> false
+
+pub fn stageLabel : OperationStage -> String
+pub fn stageLabel stage =
+  match stage with
+    | StageCapturing -> "Selection capture"
+    | StageDownloadQueued -> "Model download"
+    | StageDownloading _ _ -> "Model download"
+    | StageVerifyingModel -> "Model verification"
+    | StageLoadingModel -> "Model loading"
+    | StagePreprocessing -> "Translation preprocessing"
+    | StageGenerating -> "Translation generation"
+
+fn padZero3 : Int -> String
+fn padZero3 n =
+  if n < 10 then "00" ++ @int.toString n
+  else if n < 100 then "0" ++ @int.toString n
+  else @int.toString n
+
+fn formatPositiveCommas : Int -> String
+fn formatPositiveCommas n =
+  if n < 1000 then @int.toString n
+  else formatPositiveCommas (n / 1000) ++ "," ++ padZero3 (n % 1000)
+
+pub fn formatIntWithCommas : Int -> String
+pub fn formatIntWithCommas n =
+  if n < 0 then "-" ++ formatPositiveCommas (0 - n)
+  else formatPositiveCommas n
+
+fn formatScaledTenths : Int -> Int -> String -> String
+fn formatScaledTenths bytes unit suffix =
+  if unit <= 0 then "0.0 " ++ suffix
+  else
+    let tenths = (bytes * 10 + (unit / 2)) / unit
+    let whole = tenths / 10
+    let frac = tenths % 10
+    @int.toString whole ++ "." ++ @int.toString frac ++ " " ++ suffix
+
+pub fn formatByteCount : Int -> String
+pub fn formatByteCount bytes =
+  let clamped = if bytes < 0 then 0 else bytes
+  if clamped < 1024 then @int.toString clamped ++ " B"
+  else if clamped < 1048576 then formatScaledTenths clamped 1024 "KB"
+  else if clamped < 1073741824 then formatScaledTenths clamped 1048576 "MB"
+  else formatScaledTenths clamped 1073741824 "GB"
+
+fn clampPermille : Int -> Int -> Int
+fn clampPermille downloaded total =
+  if total <= 0 || downloaded <= 0 then 0
+  else if downloaded >= total then 1000
+  else
+    let scaled =
+      if total >= 1000000000 then
+        let denom = total / 1024
+        if denom <= 0 then 0
+        else (downloaded / 1024) * 1000 / denom
+      else
+        (downloaded * 1000) / total
+    if scaled < 0 then 0
+    else if scaled > 1000 then 1000
+    else scaled
+
+pub fn stageProgressPermille : OperationStage -> Option Int
+pub fn stageProgressPermille stage =
+  match stage with
+    | StageDownloading downloaded (Some total) ->
+      if total > 0 then Some (clampPermille downloaded total)
+      else None
+    | _ -> None
+
+pub fn stageProgressDetail : OperationStage -> String
+pub fn stageProgressDetail stage =
+  match stage with
+    | StageDownloadQueued -> "Connecting to model host…"
+    | StageDownloading downloaded (Some total) ->
+      if total > 0 then
+        let pct = clampPermille downloaded total / 10
+        formatByteCount downloaded ++ " / " ++ formatByteCount total ++ " (" ++ @int.toString pct ++ "%)"
+      else if downloaded > 0 then
+        formatByteCount downloaded ++ " downloaded"
+      else ""
+    | StageDownloading downloaded None ->
+      if downloaded > 0 then formatByteCount downloaded ++ " downloaded"
+      else ""
+    | StageVerifyingModel -> "Checking SHA-256 digest…"
+    | StageLoadingModel -> "Starting local inference server…"
+    | StagePreprocessing -> "Tokenizing prompt…"
+    | StageGenerating -> "Streaming translation…"
+    | StageCapturing -> "Reading active selection…"
+
+pub fn stageStatusText : OperationStage -> Option String -> String
+pub fn stageStatusText stage targetOpt =
+  match stage with
+    | StageCapturing -> "Capturing selected text…"
+    | StageDownloadQueued -> "Model download queued…"
+    | StageDownloading downloaded (Some total) ->
+      if total > 0 then
+        let pct = clampPermille downloaded total / 10
+        "Downloading model (" ++ @int.toString pct ++ "%)…"
+      else
+        "Downloading model…"
+    | StageDownloading _ None -> "Downloading model…"
+    | StageVerifyingModel -> "Verifying model…"
+    | StageLoadingModel -> "Loading model…"
+    | StagePreprocessing -> "Preparing translation…"
+    | StageGenerating ->
+      match targetOpt with
+        | Some lang -> "Translating to " ++ lang ++ "…"
+        | None -> "Translating…"
+
+pub fn formatSettingsSubtitle : PopupState -> String
+pub fn formatSettingsSubtitle st =
+  let s = st.settings
+  let src = if @str.len s.sourceLanguage > 0 then s.sourceLanguage else "auto"
+  let langSegment =
+    match st.targetLanguage with
+      | Some tgt -> src ++ " -> " ++ tgt
+      | None -> "Source: " ++ src
+  "Model: " ++ s.modelName
+    ++ " (" ++ s.promptKind ++ ") · "
+    ++ langSegment
+    ++ " · Ctx: " ++ formatIntWithCommas s.contextSize
+    ++ " · Max: " ++ formatIntWithCommas s.maxTokens
+
+pub fn initialStateWithSettings : String -> String -> ModelSettingsSummary -> PopupState
+pub fn initialStateWithSettings status guidance settings =
+  PopupState {
+    phase = Ready,
+    mode = Markdown,
+    settings = settings,
+    targetLanguage = None,
+    sourceText = "No text captured yet.",
+    output = guidance,
+    status = status
+  }
+
+pub fn initialState : String -> String -> PopupState
+pub fn initialState status guidance =
+  initialStateWithSettings status guidance (defaultModelSettings ())
+
+pub fn failState : PopupState -> String -> PopupState
+pub fn failState st message =
+  PopupState {
+    phase = Error None,
+    mode = st.mode,
+    settings = st.settings,
+    targetLanguage = st.targetLanguage,
+    sourceText = st.sourceText,
+    output = message,
+    status = "Action required"
+  }
+
+pub fn failStageState : PopupState -> String -> String -> PopupState
+pub fn failStageState st stageName message =
+  PopupState {
+    phase = Error (Some stageName),
+    mode = st.mode,
+    settings = st.settings,
+    targetLanguage = st.targetLanguage,
+    sourceText = st.sourceText,
+    output = stageName ++ " failed: " ++ message,
+    status = "Failed during " ++ stageName
+  }
+
+pub fn paneText : PopupState -> Pane -> String
+pub fn paneText st pane =
+  match pane with
+    | Source -> st.sourceText
+    | Translation -> st.output
+
+fn eventMatchesActive : PopupState -> RequestId -> Bool
+fn eventMatchesActive st id =
+  match st.phase with
+    | Active activeId _ -> requestIdEq activeId id
+    | _ -> false
+
+fn eventId : TranslationEvent -> RequestId
+fn eventId ev =
+  match ev with
+    | StageChanged id _ -> id
+    | Started id _ -> id
+    | Delta id _ -> id
+    | Finished id -> id
+    | Failed id _ -> id
+
+pub fn acceptEvent : PopupState -> TranslationEvent -> PopupState
+pub fn acceptEvent st ev =
+  if not (eventMatchesActive st (eventId ev)) then st
+  else
+    match ev with
+      | StageChanged id stage ->
+        PopupState {
+          phase = Active id stage,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = stageStatusText stage st.targetLanguage
+        }
+      | Started _ source ->
+        PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = source,
+          output = "",
+          status = st.status
+        }
+      | Delta id text ->
+        PopupState {
+          phase = Active id StageGenerating,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = st.sourceText,
+          output = st.output ++ text,
+          status = stageStatusText StageGenerating st.targetLanguage
+        }
+      | Finished _ ->
+        PopupState {
+          phase = Complete,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = "Translation complete"
+        }
+      | Failed _ message ->
+        match st.phase with
+          | Active _ stage -> failStageState st (stageLabel stage) message
+          | _ -> failState st message
+
+fn startState : PopupState -> RequestId -> String -> OperationStage -> PopupState
+fn startState st id targetLanguage initialStage =
+  let targetOpt = Some targetLanguage
+  PopupState {
+    phase = Active id initialStage,
+    mode = st.mode,
+    settings = st.settings,
+    targetLanguage = targetOpt,
+    sourceText = st.sourceText,
+    output = "",
+    status = stageStatusText initialStage targetOpt
+  }
+
+fn unchanged : PopupState -> Transition
+fn unchanged st = Transition { state = st, directives = [] }
+
+pub fn transition : PopupState -> ControllerMessage -> Transition
+pub fn transition st msg =
+  match msg with
+    | MsgEvent ev ->
+      match ev with
+        | Failed id _ ->
+          if not (eventMatchesActive st id) then unchanged st
+          else Transition { state = acceptEvent st ev, directives = [DirReveal] }
+        | _ ->
+          Transition { state = acceptEvent st ev, directives = [] }
+    | MsgRequest id targetLanguage ->
+      Transition {
+        state = startState st id targetLanguage StageCapturing,
+        directives = [DirStart id targetLanguage]
+      }
+    | MsgRequestCaptured id targetLanguage text ->
+      let started = startState st id targetLanguage StagePreprocessing
+      let next = PopupState {
+        phase = started.phase,
+        mode = started.mode,
+        settings = started.settings,
+        targetLanguage = started.targetLanguage,
+        sourceText = text,
+        output = started.output,
+        status = started.status
+      }
+      Transition {
+        state = next,
+        directives = [DirStartCaptured id targetLanguage text]
+      }
+    | MsgCaptured id source ->
+      if eventMatchesActive st id then
+        let next = PopupState {
+          phase = Active id StagePreprocessing,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = source,
+          output = st.output,
+          status = stageStatusText StagePreprocessing st.targetLanguage
+        }
+        Transition { state = next, directives = [DirReveal] }
+      else
+        unchanged st
+    | MsgCancel ->
+      match st.phase with
+        | Active id stage ->
+          let next = PopupState {
+            phase = Cancelling id stage,
+            mode = st.mode,
+            settings = st.settings,
+            targetLanguage = st.targetLanguage,
+            sourceText = st.sourceText,
+            output = st.output,
+            status = "Cancelling…"
+          }
+          Transition { state = next, directives = [DirCancelActive id] }
+        | _ -> unchanged st
+    | MsgCancelled id ->
+      match st.phase with
+        | Cancelling activeId _ ->
+          if requestIdEq activeId id then
+            let next = PopupState {
+              phase = Cancelled,
+              mode = st.mode,
+              settings = st.settings,
+              targetLanguage = st.targetLanguage,
+              sourceText = st.sourceText,
+              output = st.output,
+              status = "Translation cancelled"
+            }
+            Transition { state = next, directives = [] }
+          else
+            unchanged st
+        | _ -> unchanged st
+    | MsgSetMode mode ->
+      Transition {
+        state = PopupState {
+          phase = st.phase,
+          mode = mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = st.status
+        },
+        directives = []
+      }
+    | MsgCopy pane ->
+      Transition { state = st, directives = [DirCopy (paneText st pane)] }
+    | MsgCopied ->
+      Transition {
+        state = PopupState {
+          phase = st.phase,
+          mode = st.mode,
+          settings = st.settings,
+          targetLanguage = st.targetLanguage,
+          sourceText = st.sourceText,
+          output = st.output,
+          status = "Text copied"
+        },
+        directives = []
+      }
+    | MsgHide ->
+      Transition { state = st, directives = [DirHide] }
+    | MsgQuit ->
+      Transition { state = st, directives = [DirQuit] }
+    | MsgActionFailed message ->
+      Transition { state = failState st message, directives = [DirStop, DirReveal] }
+    | MsgRevealFailed message ->
+      Transition { state = failState st message, directives = [DirStop] }
